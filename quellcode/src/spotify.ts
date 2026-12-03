@@ -209,25 +209,6 @@ export async function getTrack(id: string): Promise<SpotifyTrack> {
 
 interface PlaylistSummary { id: string; name: string; owner?: { id: string } }
 
-/** Sucht eine eigene Playlist mit diesem Namen oder legt sie (privat) an. Mit create=false: null, falls es sie nicht gibt. */
-export async function findOrCreatePlaylist(name: string, description: string, meId: string, create?: true): Promise<string>;
-export async function findOrCreatePlaylist(name: string, description: string, meId: string, create: false): Promise<string | null>;
-export async function findOrCreatePlaylist(name: string, description: string, meId: string, create = true): Promise<string | null> {
-  let next: string | null = '/me/playlists?limit=50';
-  while (next) {
-    const page: { items: (PlaylistSummary | null)[]; next: string | null } = await api(next);
-    const hit = page.items.find((p) => p && p.name === name && (!p.owner || p.owner.id === meId));
-    if (hit) return hit.id;
-    next = page.next;
-  }
-  if (!create) return null;
-  const created = await api<{ id: string }>('/me/playlists', {
-    method: 'POST',
-    body: JSON.stringify({ name, description, public: false }),
-  });
-  return created.id;
-}
-
 /** Alle Titel einer eigenen Playlist samt Hinzufügedatum (neuer Endpunkt /items). */
 export async function getPlaylistEntries(playlistId: string): Promise<PlaylistEntry[]> {
   const out: PlaylistEntry[] = [];
@@ -261,21 +242,64 @@ export async function removeFromPlaylist(playlistId: string, uris: string[]): Pr
 
 // ---------- Lieblingssongs (Bibliothek) ----------
 
-/** Alle Lieblingssongs, neueste zuerst. onProgress meldet (geladen, gesamt). */
-export async function getSavedTracks(onProgress?: (done: number, total: number) => void): Promise<PlaylistEntry[]> {
+type SavedPage = { items: { added_at?: string; track?: SpotifyTrack | null; item?: SpotifyTrack | null }[]; next: string | null; total?: number };
+
+function toEntries(page: SavedPage): PlaylistEntry[] {
   const out: PlaylistEntry[] = [];
-  let next: string | null = '/me/tracks?limit=50';
-  while (next) {
-    const page: { items: { added_at?: string; track?: SpotifyTrack | null; item?: SpotifyTrack | null }[]; next: string | null; total?: number } =
-      await api(next);
-    for (const e of page.items) {
-      const t = e.track ?? e.item;
-      if (t && t.id) out.push({ track: t, addedAt: e.added_at ? Date.parse(e.added_at) : 0 });
-    }
-    onProgress?.(out.length, page.total ?? out.length);
-    next = page.next;
+  for (const e of page.items) {
+    const t = e.track ?? e.item;
+    if (t && t.id) out.push({ track: t, addedAt: e.added_at ? Date.parse(e.added_at) : 0 });
   }
   return out;
+}
+
+/** Eine Seite Lieblingssongs (neueste zuerst). */
+export async function getSavedTracksPage(offset = 0, limit = 50): Promise<{ entries: PlaylistEntry[]; total: number }> {
+  const page = await api<SavedPage>(`/me/tracks?limit=${limit}&offset=${offset}`);
+  return { entries: toEntries(page), total: page.total ?? page.items.length };
+}
+
+/**
+ * Alle Lieblingssongs, neueste zuerst. Nach der ersten Seite werden die übrigen
+ * mehrere gleichzeitig geladen (deutlich schneller bei vielen Favoriten).
+ */
+export async function getSavedTracks(onProgress?: (done: number, total: number) => void): Promise<PlaylistEntry[]> {
+  const first = await getSavedTracksPage(0);
+  const pages: PlaylistEntry[][] = [first.entries];
+  let done = first.entries.length;
+  onProgress?.(done, first.total);
+  const offsets: number[] = [];
+  for (let off = 50; off < first.total; off += 50) offsets.push(off);
+  const PARALLEL = 4;
+  for (let i = 0; i < offsets.length; i += PARALLEL) {
+    const batch = await Promise.all(offsets.slice(i, i + PARALLEL).map((off) => getSavedTracksPage(off).then((r) => r.entries)));
+    for (const b of batch) { pages.push(b); done += b.length; }
+    onProgress?.(done, first.total);
+  }
+  const seen = new Set<string>();
+  return pages.flat().filter((e) => (seen.has(e.track.id) ? false : (seen.add(e.track.id), true)));
+}
+
+/** Mehrere eigene Playlists in einem Durchgang suchen (Name → ID). */
+export async function findPlaylists(names: string[], meId: string): Promise<Record<string, string>> {
+  const found: Record<string, string> = {};
+  let next: string | null = '/me/playlists?limit=50';
+  while (next && Object.keys(found).length < names.length) {
+    const page: { items: (PlaylistSummary | null)[]; next: string | null } = await api(next);
+    for (const p of page.items) {
+      if (p && names.includes(p.name) && !found[p.name] && (!p.owner || p.owner.id === meId)) found[p.name] = p.id;
+    }
+    next = page.next;
+  }
+  return found;
+}
+
+export async function createPlaylist(name: string, description: string): Promise<string> {
+  const created = await api<{ id: string }>('/me/playlists', {
+    method: 'POST',
+    body: JSON.stringify({ name, description, public: false }),
+  });
+  return created.id;
 }
 
 /** Als Lieblingssong speichern (neuer Endpunkt PUT /me/library mit URIs, seit Feb. 2026). */
