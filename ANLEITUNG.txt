@@ -1,5 +1,5 @@
 ==================================================================
-  RHYTHMUS-APP  –  Komplette Anleitung (Version 0.12)
+  RHYTHMUS-APP  –  Komplette Anleitung (Version 0.13)
 ==================================================================
 
 Die App schlägt dir Titel aus dem ganzen Spotify-Katalog vor –
@@ -288,8 +288,11 @@ Reiter "Entdecken"
 
 Reiter "Favoriten"
   - Alle deine Spotify-Lieblingssongs. Alle fließen ins Lernen ein.
-  - Beim ersten Start werden sie analysiert (Fortschritt wird oben
-    angezeigt). Bei vielen Songs dauert das ein paar Minuten, die
+  - Die App merkt sich deine Lieblingssongs und ihre Rhythmusdaten
+    auf dem Gerät und startet dadurch in etwa einer Sekunde. Der
+    Abgleich mit Spotify (neue oder gelöschte Favoriten) läuft
+    danach im Hintergrund, der Fortschritt steht oben. Beim allerersten
+    Start dauert die Analyse bei vielen Songs ein paar Minuten, die
     App ist trotzdem sofort benutzbar.
   - "Entfernen" löscht den Titel aus deinen Spotify-Lieblingssongs
     (mit Rückfrage).

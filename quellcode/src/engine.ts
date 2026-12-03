@@ -76,6 +76,12 @@ function saveJson(key: string, v: unknown): void {
 const norm = (s: string) => s.trim().toLowerCase();
 
 const K_REVISIT_SHOWN = 'rz.revisitShown';
+const K_LIKES_CACHE = 'rz.likesCache';
+const K_PLAYLISTS = 'rz.playlists';
+type CachedLike = [id: string, title: string, artists: string, image: string, durationMs: number, at: number];
+interface PlaylistIds { meId: string; rej: string; post: string; oldFav?: string | null }
+const REJ_DESC = 'Abgelehnte Vorschläge, kommen nach ca. 3 Monaten wieder (Rhythmus-App)';
+const POST_DESC = 'Mit "Später" verschobene Vorschläge, kommen nach ca. 3 Monaten wieder (Rhythmus-App)';
 const K_LATER = 'rz.later';
 function loadLater(): LaterEntry[] {
   try {
@@ -127,56 +133,110 @@ export class Engine {
     this.onProgress();
   }
 
-  async init(): Promise<void> {
+  /** Eigene Playlists finden bzw. anlegen; IDs werden für schnelle Starts gemerkt. */
+  private async resolvePlaylists(): Promise<PlaylistIds> {
     const me = await sp.getMe();
-    this.meId = me.id;
-    const [rejId, oldFavId, postId] = await Promise.all([
-      sp.findOrCreatePlaylist(REJ_NAME, 'Abgelehnte Vorschläge, kommen nach ca. 3 Monaten wieder (Rhythmus-App)', me.id),
-      sp.findOrCreatePlaylist(FAV_NAME, '', me.id, false),
-      sp.findOrCreatePlaylist(POSTPONE_NAME, 'Mit "Später" verschobene Vorschläge, kommen nach ca. 3 Monaten wieder (Rhythmus-App)', me.id),
-    ]);
-    this.rejId = rejId;
-    this.postId = postId;
+    const found = await sp.findPlaylists([REJ_NAME, POSTPONE_NAME, FAV_NAME], me.id);
+    const ids: PlaylistIds = {
+      meId: me.id,
+      rej: found[REJ_NAME] ?? await sp.createPlaylist(REJ_NAME, REJ_DESC),
+      post: found[POSTPONE_NAME] ?? await sp.createPlaylist(POSTPONE_NAME, POST_DESC),
+      oldFav: found[FAV_NAME] ?? null,
+    };
+    saveJson(K_PLAYLISTS, ids);
+    return ids;
+  }
 
-    this.setProgress('Lieblingssongs laden', 0, 0);
-    const [saved, rej, oldFav, post] = await Promise.all([
-      sp.getSavedTracks((d, t) => this.setProgress('Lieblingssongs laden', d, t)),
-      sp.getPlaylistEntries(this.rejId),
-      oldFavId ? sp.getPlaylistEntries(oldFavId) : Promise.resolve([]),
-      sp.getPlaylistEntries(this.postId),
-    ]);
-    for (const e of post) {
+  private applyEntries(target: Map<string, { info: TrackInfo; at: number }>, entries: sp.PlaylistEntry[]): void {
+    for (const e of entries) {
       const i = infoFromTrack(e.track);
       this.info.set(i.id, i);
-      const prev = this.postponed.get(i.id);
-      if (!prev || prev.at < e.addedAt) this.postponed.set(i.id, { info: i, at: e.addedAt });
+      const prev = target.get(i.id);
+      if (!prev || prev.at < e.addedAt) target.set(i.id, { info: i, at: e.addedAt });
     }
-    for (const e of saved) {
-      const i = infoFromTrack(e.track);
-      this.info.set(i.id, i);
-      this.likes.set(i.id, { info: i, at: e.addedAt });
-    }
-    // Titel aus der alten Playlist "Rhythmus-Favoriten" einmalig als Lieblingssongs speichern
-    const missing = oldFav.filter((e) => !this.likes.has(e.track.id));
-    if (missing.length) {
-      try {
-        await sp.saveToLibrary(missing.map((e) => e.track.uri));
-        for (const e of missing) { const i = infoFromTrack(e.track); this.info.set(i.id, i); this.likes.set(i.id, { info: i, at: Date.now() }); }
-      } catch { /* nicht kritisch, nächster Start versucht es erneut */ }
-    }
-    for (const e of rej) {
-      const i = infoFromTrack(e.track);
-      this.info.set(i.id, i);
-      const prev = this.dislikes.get(i.id);
-      if (!prev || prev.at < e.addedAt) this.dislikes.set(i.id, { info: i, at: e.addedAt });
-    }
+  }
 
-    // Erst Ablehnungen + die 200 neuesten Lieblingssongs analysieren, damit es schnell losgeht;
-    // der Rest läuft im Hintergrund weiter (bereits analysierte Titel kommen aus dem Speicher).
+  private saveLikesCache(): void {
+    const items: CachedLike[] = [...this.likes.values()]
+      .sort((a, b) => b.at - a.at)
+      .map(({ info, at }) => [info.id, info.title, info.artists, info.image ?? '', info.durationMs ?? 0, at]);
+    saveJson(K_LIKES_CACHE, { v: 1, savedAt: Date.now(), items });
+  }
+
+  /**
+   * Schneller Start: Lieblingssongs, Playlist-IDs und Rhythmusdaten kommen aus dem Gerätespeicher,
+   * der Abgleich mit Spotify läuft danach im Hintergrund.
+   */
+  async init(): Promise<void> {
+    const cached = loadJson<{ items?: CachedLike[] } | null>(K_LIKES_CACHE, null);
+    for (const [id, title, artists, image, durationMs, at] of cached?.items ?? []) {
+      const info: TrackInfo = { id, uri: `spotify:track:${id}`, title, artists, artistList: artists ? artists.split(', ') : [], image: image || undefined, durationMs: durationMs || undefined };
+      this.info.set(id, info);
+      this.likes.set(id, { info, at });
+    }
+    const haveCache = this.likes.size > 0;
+
+    this.setProgress('Verbinde mit Spotify', 0, 0);
+    let pl = loadJson<PlaylistIds | null>(K_PLAYLISTS, null);
+    const loadLists = async (ids: PlaylistIds) => Promise.all([
+      sp.getPlaylistEntries(ids.rej),
+      sp.getPlaylistEntries(ids.post),
+      haveCache ? Promise.resolve(null) : sp.getSavedTracksPage(0),
+    ]);
+    let lists: Awaited<ReturnType<typeof loadLists>>;
+    try {
+      pl ??= await this.resolvePlaylists();
+      lists = await loadLists(pl);
+    } catch (e) {
+      // Gemerkte Playlist gelöscht/ungültig → neu suchen
+      if (!/404|403/.test((e as Error).message)) throw e;
+      pl = await this.resolvePlaylists();
+      lists = await loadLists(pl);
+    }
+    this.meId = pl.meId;
+    this.rejId = pl.rej;
+    this.postId = pl.post;
+    const [rej, post, firstLikes] = lists;
+    this.applyEntries(this.dislikes, rej);
+    this.applyEntries(this.postponed, post);
+    if (firstLikes) this.applyEntries(this.likes, firstLikes.entries);
+
+    // Nur das Nötigste vorab analysieren (meist schon im Speicher), der Rest im Hintergrund
     const likeIds = [...this.likes.entries()].sort((a, b) => b[1].at - a[1].at).map(([id]) => id);
-    await this.loadFeatures([...this.dislikes.keys(), ...this.postponed.keys(), ...likeIds.slice(0, 200)]);
-    this.analyzing = this.analyzeInBackground(likeIds.slice(200));
+    await this.loadFeatures([...this.dislikes.keys(), ...this.postponed.keys(), ...likeIds.slice(0, 50)]);
+    this.analyzing = this.backgroundSync(pl);
     void this.analyzing;
+  }
+
+  /** Hintergrund: alle Lieblingssongs mit Spotify abgleichen, alte Playlist übernehmen, Rest analysieren. */
+  private async backgroundSync(pl: PlaylistIds): Promise<void> {
+    const started = Date.now();
+    try {
+      const all = await sp.getSavedTracks((d, t) => this.setProgress('Lieblingssongs abgleichen', d, t));
+      const fresh = new Map<string, { info: TrackInfo; at: number }>();
+      this.applyEntries(fresh, all);
+      // Während des Abgleichs neu gespeicherte Titel behalten
+      this.likes.forEach((v, id) => { if (v.at >= started && !fresh.has(id)) fresh.set(id, v); });
+      this.likes = fresh;
+      this.saveLikesCache();
+      this.rescore();
+    } catch { /* offline o. Ä.: mit dem gespeicherten Stand weiterarbeiten */ }
+
+    // Titel aus der alten Playlist "Rhythmus-Favoriten" einmalig als Lieblingssongs speichern
+    if (pl.oldFav) {
+      try {
+        const oldFav = await sp.getPlaylistEntries(pl.oldFav);
+        const missing = oldFav.filter((e) => !this.likes.has(e.track.id));
+        if (missing.length) {
+          await sp.saveToLibrary(missing.map((e) => e.track.uri));
+          this.applyEntries(this.likes, missing.map((e) => ({ ...e, addedAt: Date.now() })));
+          this.saveLikesCache();
+        }
+      } catch { /* nächster Start versucht es erneut */ }
+    }
+
+    const likeIds = [...this.likes.entries()].sort((a, b) => b[1].at - a[1].at).map(([id]) => id);
+    await this.analyzeInBackground(likeIds.filter((id) => !this.features.has(id)));
   }
 
   analyzing: Promise<void> | null = null;
@@ -184,7 +244,7 @@ export class Engine {
   private async analyzeInBackground(ids: string[]): Promise<void> {
     const total = this.likes.size;
     for (let i = 0; i < ids.length; i += 120) {
-      this.setProgress('Lieblingssongs analysieren', total - ids.length + i, total);
+      this.setProgress('Neue Lieblingssongs analysieren', total - ids.length + i, total);
       try { await this.loadFeatures(ids.slice(i, i + 120)); } catch { /* weiter mit dem Rest */ }
       this.rescore();
     }
@@ -644,7 +704,7 @@ export class Engine {
       this.likes.set(id, { info, at: Date.now() });
       newly.push(id);
     });
-    if (newly.length) this.rescore();
+    if (newly.length) { this.rescore(); this.saveLikesCache(); }
     return newly;
   }
 
@@ -693,6 +753,7 @@ export class Engine {
       this.dislikes.set(info.id, { info, at: Date.now() });
     }
     this.rescore();
+    this.saveLikesCache();
     return this.enqueue(async () => {
       if (wasPostponed) await sp.removeFromPlaylist(this.postId, [info.uri]);
       if (yes) {
@@ -717,6 +778,7 @@ export class Engine {
     await sp.removeFromLibrary([info.uri]);
     this.likes.delete(info.id);
     this.rescore();
+    this.saveLikesCache();
   }
 
   async search(q: string, offset = 0): Promise<TrackInfo[]> {
