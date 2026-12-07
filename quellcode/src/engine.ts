@@ -203,7 +203,9 @@ export class Engine {
 
     // Nur das Nötigste vorab analysieren (meist schon im Speicher), der Rest im Hintergrund
     const likeIds = [...this.likes.entries()].sort((a, b) => b[1].at - a[1].at).map(([id]) => id);
-    await this.loadFeatures([...this.dislikes.keys(), ...this.postponed.keys(), ...likeIds.slice(0, 50)]);
+    try {
+      await this.loadFeatures([...this.dislikes.keys(), ...this.postponed.keys(), ...likeIds.slice(0, 50)]);
+    } catch { this.reccoDown = true; /* Rhythmus-Dienst gestört: trotzdem starten, Daten kommen später */ }
     this.analyzing = this.backgroundSync(pl);
     void this.analyzing;
   }
@@ -240,12 +242,14 @@ export class Engine {
   }
 
   analyzing: Promise<void> | null = null;
+  /** Rhythmus-Dienst zuletzt nicht erreichbar? Dann Vorschläge vorübergehend ohne Rhythmusdaten. */
+  reccoDown = false;
 
   private async analyzeInBackground(ids: string[]): Promise<void> {
     const total = this.likes.size;
     for (let i = 0; i < ids.length; i += 120) {
       this.setProgress('Neue Lieblingssongs analysieren', total - ids.length + i, total);
-      try { await this.loadFeatures(ids.slice(i, i + 120)); } catch { /* weiter mit dem Rest */ }
+      try { await this.loadFeatures(ids.slice(i, i + 120)); } catch { await new Promise((r) => setTimeout(r, 30_000)); /* Dienst gestört: später weiter */ }
       this.rescore();
     }
     this.setProgress('', total, total);
@@ -319,12 +323,19 @@ export class Engine {
     await Promise.all(tasks);
 
     const fresh = [...candidates].filter((id) => this.allowed(id, now) && !this.pool.some((p) => p.features.spotifyId === id) && !this.upcoming.some((u) => u.item.features.spotifyId === id));
-    await this.loadFeatures(fresh);
+    try {
+      await this.loadFeatures(fresh);
+      this.reccoDown = false;
+    } catch { this.reccoDown = true; }
     const likes = this.rated(this.likes);
     const dislikes = this.rated(this.dislikes);
     for (const id of fresh) {
       const f = this.features.get(id);
       if (f) this.pool.push(score(f, likes, dislikes, now));
+      else if (this.reccoDown) {
+        // Notbetrieb: ohne Rhythmusdaten trotzdem vorschlagen, damit die Musik nicht stoppt
+        this.pool.push({ features: { spotifyId: id, tempo: 0, danceability: 0, energy: 0, valence: 0, acousticness: 0, instrumentalness: 0, speechiness: 0, loudness: 0 }, score: 0.2 + Math.random() * 0.1, likeSim: 0 });
+      }
     }
   }
 

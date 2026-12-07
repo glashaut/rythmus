@@ -126,13 +126,18 @@ export async function handleRedirect(): Promise<boolean> {
 }
 
 async function requestToken(body: Record<string, string>): Promise<Token> {
-  const res = await fetch(TOKEN_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams(body),
+  const res = await withRetry(async () => {
+    const r = await fetchWithTimeout(TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(body),
+    });
+    if (r.status >= 500) throw new Error(`Spotify ${r.status}`);
+    return r;
   });
   if (!res.ok) {
-    if (body.grant_type === 'refresh_token') logout();
+    // Nur abmelden, wenn Spotify die Anmeldung wirklich ablehnt – nicht bei Störungen oder Netzproblemen
+    if (body.grant_type === 'refresh_token' && (res.status === 400 || res.status === 401)) logout();
     throw new Error(`Token-Anfrage fehlgeschlagen (${res.status}).`);
   }
   const data = (await res.json()) as { access_token: string; refresh_token?: string; expires_in: number; scope?: string };
@@ -164,12 +169,51 @@ async function accessToken(force = false): Promise<string> {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** fetch mit Zeitlimit: hängende Verbindungen (Handy im Funkloch) brechen nach 15 s ab. */
+export async function fetchWithTimeout(url: string, init: RequestInit = {}, ms = 15_000): Promise<Response> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  try { return await fetch(url, { ...init, signal: ctrl.signal }); } finally { clearTimeout(t); }
+}
+
+/** Vorübergehender Fehler (Netz weg, Zeitüberschreitung, Server-Störung)? Dann lohnt ein neuer Versuch. */
+export function isTransient(e: unknown): boolean {
+  const m = (e as Error)?.message ?? '';
+  return e instanceof TypeError || (e as Error)?.name === 'AbortError' || /\b5\d\d\b|Failed to fetch|Load failed|NetworkError|network/i.test(m);
+}
+
+/** Verständliche Fehlermeldung für die Anzeige. */
+export function friendlyError(e: unknown): string {
+  const m = (e as Error)?.message ?? String(e);
+  if (e instanceof TypeError || (e as Error)?.name === 'AbortError' || /Failed to fetch|Load failed|NetworkError|aborted/i.test(m)) {
+    return 'Keine Verbindung – bitte Internet prüfen. Die App versucht es automatisch weiter.';
+  }
+  if (/Spotify 5\d\d/.test(m)) return 'Spotify antwortet gerade nicht (Störung bei Spotify). Die App versucht es automatisch weiter.';
+  if (/Rhythmus-Dienst/.test(m)) return 'Der Rhythmus-Dienst ist gerade nicht erreichbar. Vorschläge kommen vorübergehend ohne Rhythmusdaten.';
+  return m;
+}
+
+/** Bis zu 3 Versuche bei vorübergehenden Fehlern (nach 1 s und 3 s). */
+async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
+  const waits = [1000, 3000];
+  for (let i = 0; ; i++) {
+    try { return await fn(); } catch (e) {
+      if (i >= waits.length || !isTransient(e)) throw e;
+      await sleep(waits[i]);
+    }
+  }
+}
+
 /** Allgemeiner API-Aufruf mit Token-Erneuerung und Warten bei Ratenbegrenzung (429). */
 export async function api<T>(path: string, init: RequestInit = {}, attempt = 0): Promise<T> {
   const token = await accessToken();
-  const res = await fetch(path.startsWith('http') ? path : API + path, {
-    ...init,
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(init.headers ?? {}) },
+  const res = await withRetry(async () => {
+    const r = await fetchWithTimeout(path.startsWith('http') ? path : API + path, {
+      ...init,
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(init.headers ?? {}) },
+    });
+    if (r.status >= 500) throw new Error(`Spotify ${r.status}`);
+    return r;
   });
   if (res.status === 401 && attempt === 0) {
     await accessToken(true);

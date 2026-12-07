@@ -1,6 +1,7 @@
 // Rhythmus-Daten von ReccoBeats (kostenlos, kein API-Schlüssel).
 // Ersatz für Spotifys abgeschaltete Endpunkte /audio-features und /recommendations.
 import type { Features } from './rhythm';
+import { fetchWithTimeout } from './spotify';
 
 const BASE = 'https://api.reccobeats.com/v1';
 const K_CACHE = 'rz.features';
@@ -18,7 +19,14 @@ export function spotifyIdOf(entry: { href?: string; spotifyId?: string; id?: str
 }
 
 async function get<T>(path: string, attempt = 0): Promise<T> {
-  const res = await fetch(BASE + path, { headers: { Accept: 'application/json' } });
+  let res: Response;
+  try {
+    res = await fetchWithTimeout(BASE + path, { headers: { Accept: 'application/json' } }, 12_000);
+  } catch (e) {
+    if (attempt < 2) { await sleep(1500 * (attempt + 1)); return get<T>(path, attempt + 1); }
+    throw new Error(`Rhythmus-Dienst nicht erreichbar (${(e as Error).message})`);
+  }
+  if (res.status >= 500 && attempt < 2) { await sleep(1500 * (attempt + 1)); return get<T>(path, attempt + 1); }
   if (res.status === 429 && attempt < 3) {
     const wait = Number(res.headers.get('Retry-After') ?? '2');
     await sleep(Math.min(30, Math.max(1, wait)) * 1000);
