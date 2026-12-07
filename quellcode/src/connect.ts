@@ -1,7 +1,7 @@
 // Ganze Titel abspielen (Premium): Fernsteuerung über Spotify Connect.
 // Spielt auf jedem Spotify-Gerät: Spotify-App am Handy, Spotify-Programm am PC,
 // open.spotify.com im Browser, Lautsprecher – oder direkt in diesem Browser (Web Playback SDK, nur PC).
-import { api, getAccessToken } from './spotify';
+import { api, friendlyError, getAccessToken, isTransient } from './spotify';
 
 export interface Device { id: string; name: string; type: string; isActive: boolean; isBrowser?: boolean }
 export interface PlayerState { deviceId?: string; trackId?: string; trackName?: string; trackArtists?: string; positionMs: number; durationMs: number; isPlaying: boolean; at: number }
@@ -79,6 +79,7 @@ export function isRestriction(e: unknown): boolean {
 
 /** Verständliche Meldung für typische Connect-Fehler. */
 export function explain(e: unknown): string {
+  if (isTransient(e)) return friendlyError(e);
   const m = (e as Error)?.message ?? String(e);
   if (/404/.test(m)) return 'Das Gerät ist nicht mehr erreichbar. Öffne Spotify dort kurz und tippe auf ⟳.';
   if (/403/.test(m) && /premium/i.test(m)) return 'Spotify meldet: Für die Steuerung ist Premium nötig. Bitte mit dem Premium-Konto anmelden.';

@@ -16,26 +16,52 @@ export default function App() {
   const [version, setVersion] = useState(0); // erzwingt Neuzeichnen nach Änderungen
   const bump = useCallback(() => setVersion((v) => v + 1), []);
 
+  const [attempt, setAttempt] = useState(0);
   const boot = useCallback(async () => {
     setPhase('loading');
     try {
       await sp.handleRedirect();
-      if (sp.isLoggedIn() && !sp.hasRequiredScopes()) {
-        sp.logout();
-        setError('Neue Funktionen (Lieblingssongs, ganze Titel abspielen) brauchen zusätzliche Rechte. Bitte einmal neu anmelden.');
-      }
-      if (!sp.isLoggedIn()) { setPhase('login'); return; }
-      const engine = new Engine();
-      engine.onProgress = bump;
-      engineRef.current = engine;
-      await engine.init();
-      setPhase('ready');
     } catch (e) {
-      engineRef.current = null;
-      setError((e as Error).message);
-      setPhase(sp.isLoggedIn() ? 'error' : 'login');
+      setError(sp.friendlyError(e));
+      setPhase('login');
+      return;
     }
+    if (sp.isLoggedIn() && !sp.hasRequiredScopes()) {
+      sp.logout();
+      setError('Neue Funktionen (Lieblingssongs, ganze Titel abspielen) brauchen zusätzliche Rechte. Bitte einmal neu anmelden.');
+    }
+    if (!sp.isLoggedIn()) { setPhase('login'); return; }
+    // Bei Verbindungsproblemen automatisch mehrmals versuchen, bevor ein Fehler angezeigt wird
+    const waits = [0, 2000, 5000, 10000];
+    let lastErr: unknown = null;
+    for (let i = 0; i < waits.length; i++) {
+      if (waits[i]) await new Promise((r) => setTimeout(r, waits[i]));
+      setAttempt(i);
+      try {
+        const engine = new Engine();
+        engine.onProgress = bump;
+        engineRef.current = engine;
+        await engine.init();
+        setError('');
+        setPhase('ready');
+        return;
+      } catch (e) {
+        engineRef.current = null;
+        lastErr = e;
+        if (!sp.isLoggedIn()) break; // Anmeldung wirklich abgelaufen
+        if (!sp.isTransient(e)) break;
+      }
+    }
+    setError(sp.friendlyError(lastErr));
+    setPhase(sp.isLoggedIn() ? 'error' : 'login');
   }, [bump]);
+
+  // Netz wieder da → automatisch neu verbinden
+  useEffect(() => {
+    const onOnline = () => { if (phase === 'error') void boot(); };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [phase, boot]);
 
   // Nur einmal starten (React StrictMode ruft Effekte in der Entwicklung doppelt auf)
   const booted = useRef(false);
@@ -68,6 +94,7 @@ export default function App() {
         <div className="panel center">
           <Spinner />
           <p className="muted">{p?.phase ? `${p.phase} … ${p.total ? `${p.done} / ${p.total}` : ''}` : 'Verbinde mit Spotify …'}</p>
+          {attempt > 0 && <p className="muted small">Verbindung hakt – neuer Versuch {attempt + 1} von 4 …</p>}
         </div>
       </Shell>
     );
@@ -76,9 +103,11 @@ export default function App() {
     return (
       <Shell>
         <div className="panel center">
+          <h2>Keine Verbindung zu Spotify</h2>
           <p className="error">{error || 'Unbekannter Fehler'}</p>
-          <button className="primary" onClick={() => void boot()}>Nochmal versuchen</button>
-          <button className="link" onClick={() => { sp.logout(); setPhase('login'); }}>Abmelden</button>
+          <button className="primary big" onClick={() => void boot()}>Nochmal versuchen</button>
+          <p className="muted small">Sobald das Internet wieder da ist, verbindet sich die App von selbst. Abmelden ist dafür nicht nötig.</p>
+          <button className="link small" onClick={() => { sp.logout(); setPhase('login'); }}>Abmelden</button>
         </div>
       </Shell>
     );
@@ -165,19 +194,41 @@ function Discover({ engine, onChange, goSearch }: { engine: Engine; onChange: ()
   const [artistBusy, setArtistBusy] = useState('');
   const started = useRef(false);
 
+  const retryTimer = useRef<number | undefined>(undefined);
+  const retryCount = useRef(0);
   const load = useCallback(async (play: boolean) => {
+    window.clearTimeout(retryTimer.current);
     setLoading(true); setMsg(''); setHearted('');
+    let ok = false;
     try {
       const s = await engine.next();
-      setStartAt(0);
-      posRef.current = 0;
-      setAutoplay(play);
-      setCurrent(s);
-      if (!s) setMsg('Gerade keine passenden Kandidaten gefunden. Probier es gleich nochmal.');
+      if (s) {
+        setStartAt(0);
+        posRef.current = 0;
+        setAutoplay(play);
+        setCurrent(s);
+        ok = true;
+        retryCount.current = 0;
+      }
     } catch (e) {
-      setMsg((e as Error).message);
+      setMsg(sp.friendlyError(e));
     } finally { setLoading(false); }
+    if (!ok) {
+      // Nicht stehen bleiben: in Kürze automatisch nochmal (bisheriger Titel bleibt sichtbar)
+      retryCount.current++;
+      const wait = Math.min(30_000, 3000 * retryCount.current);
+      setMsg((m) => m || 'Gerade keine Vorschläge – neuer Versuch läuft gleich automatisch …');
+      retryTimer.current = window.setTimeout(() => void loadRef.current(play), wait);
+    }
   }, [engine]);
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  useEffect(() => {
+    // Netz wieder da → sofort neu versuchen
+    const onOnline = () => { if (retryCount.current > 0) void loadRef.current(true); };
+    window.addEventListener('online', onOnline);
+    return () => { window.removeEventListener('online', onOnline); window.clearTimeout(retryTimer.current); };
+  }, []);
 
   useEffect(() => { if (!started.current) { started.current = true; void load(false); } }, [load]);
 
@@ -279,7 +330,7 @@ function Discover({ engine, onChange, goSearch }: { engine: Engine; onChange: ()
         : `★ ${name} markiert – aber gerade keine neuen Titel gefunden.`);
     } catch (e) {
       setNote('');
-      setMsg(`Künstler-Suche fehlgeschlagen: ${(e as Error).message}`);
+      setMsg(`Künstler-Suche fehlgeschlagen: ${sp.friendlyError(e)}`);
     } finally {
       setArtistBusy('');
       onChange();
@@ -301,6 +352,7 @@ function Discover({ engine, onChange, goSearch }: { engine: Engine; onChange: ()
   ) : null;
   const topNotice = msg ? <span className="error">{msg}</span>
     : note ? <>{note}</>
+    : engine.reccoDown ? <>Rhythmus-Dienst gerade nicht erreichbar – Vorschläge kommen vorübergehend ohne Rhythmusdaten.</>
     : hearted ? <>♥ {hearted} in Spotify gespeichert – zählt als „Ja“.</>
     : engine.progress.phase && engine.progress.total > 0 ? <>{engine.progress.phase}: {engine.progress.done} / {engine.progress.total} – Vorschläge werden laufend genauer.</>
     : noFavs ? <>Noch keine Favoriten – erst mal reiner Zufall. <button className="link inline" onClick={goSearch}>Lieblingstitel suchen</button></>

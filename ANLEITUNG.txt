@@ -1,5 +1,5 @@
 ==================================================================
-  RHYTHMUS-APP  –  Komplette Anleitung (Version 0.13)
+  RHYTHMUS-APP  –  Komplette Anleitung (Version 0.14)
 ==================================================================
 
 Die App schlägt dir Titel aus dem ganzen Spotify-Katalog vor –
@@ -387,6 +387,14 @@ Problem: Am Handy läuft kein Ton / gelber Hinweis "Spotify auf dem
      "Spotify öffnen" tippen (oder die Spotify-App selbst öffnen),
      zurück zur Rhythmus-App wechseln, "Nochmal" tippen.
      Solange Musik läuft, wechseln die Titel danach automatisch.
+
+Problem: "Keine Verbindung zu Spotify"
+  -> Die App versucht es beim Start selbst bis zu 4-mal und
+     verbindet sich automatisch neu, sobald das Internet wieder da
+     ist. Abmelden ist dafür NICHT nötig – einfach warten oder
+     "Nochmal versuchen" tippen.
+  -> Hinweis "Rhythmus-Dienst gerade nicht erreichbar": Die App
+     läuft weiter, schlägt aber vorübergehend ohne Rhythmusdaten vor.
 
 Problem: Hinweis "Spotify spielt gerade: ..."
   -> Spotify spielt etwas anderes als den angezeigten Vorschlag
