@@ -9,6 +9,8 @@ import { addLater, ARTIST_COUNT, artistTurn, dueLater, laterExhausted, mayResugg
 export const FAV_NAME = 'Rhythmus-Favoriten'; // ältere Version, wird einmalig in die Lieblingssongs übernommen
 export const REJ_NAME = 'Rhythmus-Abgelehnt';
 export const POSTPONE_NAME = 'Rhythmus-Später';
+export const ARTIST_PL_NAME = 'Rhythmus-Künstler';
+const ART_DESC = 'Markierte Künstler, je ein Titel pro Künstler (Rhythmus-App)';
 
 /**
  * Zufällige Suchanfrage über den ganzen Spotify-Katalog – ohne Genre.
@@ -65,7 +67,13 @@ const pickRandom = <T,>(arr: T[], n: number): T[] => {
 
 const K_ARTISTS = 'rz.artists';
 const K_ARTIST_QUEUE = 'rz.artistQueue';
-interface ArtistEntry { name: string; addedAt: number; total: number; served: number }
+interface ArtistEntry {
+  name: string; addedAt: number; total: number; served: number;
+  /** Stellvertreter-Titel in der Playlist "Rhythmus-Künstler" (für den Abgleich zwischen Geräten) */
+  uri?: string;
+  /** in Spotify gespeichert? false = noch hochladen; 'local' = kein passender Titel, nur auf diesem Gerät */
+  synced?: boolean | 'local';
+}
 interface ArtistQueued { id: string; artist: string }
 function loadJson<T>(key: string, fallback: T): T {
   try { const v = JSON.parse(localStorage.getItem(key) ?? 'null') as T | null; return v ?? fallback; } catch { return fallback; }
@@ -79,7 +87,7 @@ const K_REVISIT_SHOWN = 'rz.revisitShown';
 const K_LIKES_CACHE = 'rz.likesCache';
 const K_PLAYLISTS = 'rz.playlists';
 type CachedLike = [id: string, title: string, artists: string, image: string, durationMs: number, at: number];
-interface PlaylistIds { meId: string; rej: string; post: string; oldFav?: string | null }
+interface PlaylistIds { meId: string; rej: string; post: string; art?: string; oldFav?: string | null }
 const REJ_DESC = 'Abgelehnte Vorschläge, kommen nach ca. 3 Monaten wieder (Rhythmus-App)';
 const POST_DESC = 'Mit "Später" verschobene Vorschläge, kommen nach ca. 3 Monaten wieder (Rhythmus-App)';
 const K_LATER = 'rz.later';
@@ -112,6 +120,10 @@ export class Engine {
   /** Mit "Später" verschobene Titel (private Playlist, Datum = wann verschoben) */
   postponed = new Map<string, { info: TrackInfo; at: number }>();
   postId = '';
+  artId = '';
+  /** Meldungen aus dem Abgleich (z. B. Künstler auf anderem Gerät markiert) für die Anzeige */
+  syncNotes: string[] = [];
+  private lastSync = 0;
   private revisitShown: Record<string, number> = loadJson<Record<string, number>>(K_REVISIT_SHOWN, {});
   /** Spotify-Schreibvorgänge nacheinander ausführen (wichtig für "Zurück") */
   private net: Promise<void> = Promise.resolve();
@@ -136,11 +148,12 @@ export class Engine {
   /** Eigene Playlists finden bzw. anlegen; IDs werden für schnelle Starts gemerkt. */
   private async resolvePlaylists(): Promise<PlaylistIds> {
     const me = await sp.getMe();
-    const found = await sp.findPlaylists([REJ_NAME, POSTPONE_NAME, FAV_NAME], me.id);
+    const found = await sp.findPlaylists([REJ_NAME, POSTPONE_NAME, ARTIST_PL_NAME, FAV_NAME], me.id);
     const ids: PlaylistIds = {
       meId: me.id,
       rej: found[REJ_NAME] ?? await sp.createPlaylist(REJ_NAME, REJ_DESC),
       post: found[POSTPONE_NAME] ?? await sp.createPlaylist(POSTPONE_NAME, POST_DESC),
+      art: found[ARTIST_PL_NAME] ?? await sp.createPlaylist(ARTIST_PL_NAME, ART_DESC),
       oldFav: found[FAV_NAME] ?? null,
     };
     saveJson(K_PLAYLISTS, ids);
@@ -178,6 +191,7 @@ export class Engine {
 
     this.setProgress('Verbinde mit Spotify', 0, 0);
     let pl = loadJson<PlaylistIds | null>(K_PLAYLISTS, null);
+    if (pl && !pl.art) pl = null; // ältere Version: Künstler-Playlist noch suchen/anlegen
     const loadLists = async (ids: PlaylistIds) => Promise.all([
       sp.getPlaylistEntries(ids.rej),
       sp.getPlaylistEntries(ids.post),
@@ -196,6 +210,7 @@ export class Engine {
     this.meId = pl.meId;
     this.rejId = pl.rej;
     this.postId = pl.post;
+    this.artId = pl.art ?? '';
     const [rej, post, firstLikes] = lists;
     this.applyEntries(this.dislikes, rej);
     this.applyEntries(this.postponed, post);
@@ -237,8 +252,107 @@ export class Engine {
       } catch { /* nächster Start versucht es erneut */ }
     }
 
+    try { await this.enqueue(async () => { if (await this.syncArtists()) this.rescore(); }); } catch { /* beim nächsten Abgleich */ }
+    this.lastSync = Date.now();
+    this.onProgress();
+
     const likeIds = [...this.likes.entries()].sort((a, b) => b[1].at - a[1].at).map(([id]) => id);
     await this.analyzeInBackground(likeIds.filter((id) => !this.features.has(id)));
+  }
+
+  // ---------- Abgleich zwischen Geräten ----------
+
+  /**
+   * Laufender Abgleich (alle paar Minuten und beim Zurückkehren in die App):
+   * Abgelehnt/Später/Künstler aus den Playlists, neue Lieblingssongs von der ersten Seite.
+   * Wartet, bis eigene Schreibvorgänge erledigt sind, damit nichts überschrieben wird.
+   */
+  async syncNow(force = false): Promise<boolean> {
+    if (!force && Date.now() - this.lastSync < 20_000) return false;
+    this.lastSync = Date.now();
+    let changed = false;
+    await this.enqueue(async () => {
+      const [rej, post, first] = await Promise.all([
+        sp.getPlaylistEntries(this.rejId),
+        sp.getPlaylistEntries(this.postId),
+        sp.getSavedTracksPage(0),
+      ]);
+      const sig = (m: Map<string, { at: number }>) => [...m.entries()].map(([id, v]) => id + v.at).sort().join();
+      const before = sig(this.dislikes) + '|' + sig(this.postponed);
+      const d = new Map<string, { info: TrackInfo; at: number }>();
+      const p = new Map<string, { info: TrackInfo; at: number }>();
+      this.applyEntries(d, rej);
+      this.applyEntries(p, post);
+      this.dislikes = d;
+      this.postponed = p;
+      if (sig(this.dislikes) + '|' + sig(this.postponed) !== before) changed = true;
+      for (const e of first.entries) {
+        if (!this.likes.has(e.track.id)) { this.applyEntries(this.likes, [e]); changed = true; }
+      }
+      if (changed) {
+        await this.loadFeatures([...this.dislikes.keys(), ...this.postponed.keys(), ...first.entries.map((e) => e.track.id)]).catch(() => undefined);
+        this.saveLikesCache();
+      }
+    });
+    await this.enqueue(async () => { if (await this.syncArtists()) changed = true; });
+    if (changed) this.rescore();
+    return changed;
+  }
+
+  /** Künstler-Markierungen über die Playlist "Rhythmus-Künstler" abgleichen. */
+  private async syncArtists(): Promise<boolean> {
+    if (!this.artId) return false;
+    const entries = await sp.getPlaylistEntries(this.artId);
+    const remote = new Map<string, { name: string; uri: string; at: number }>();
+    for (const e of entries) {
+      const name = e.track.artists?.[0]?.name;
+      if (name && !remote.has(norm(name))) remote.set(norm(name), { name, uri: e.track.uri, at: e.addedAt });
+    }
+    let changed = false;
+    // Auf diesem Gerät markiert, aber noch nicht in Spotify → hochladen (auch ältere Markierungen)
+    for (const a of this.artists) {
+      if (!a.synced && !remote.has(norm(a.name))) {
+        await this.uploadArtist(a).catch(() => undefined);
+        if (a.uri) remote.set(norm(a.name), { name: a.name, uri: a.uri, at: Date.now() });
+      } else if (remote.has(norm(a.name)) && a.synced !== true) {
+        a.synced = true;
+        a.uri = remote.get(norm(a.name))!.uri;
+      }
+    }
+    // Auf anderem Gerät abgewählt → hier auch abwählen
+    for (const a of [...this.artists]) {
+      if (a.synced === true && !remote.has(norm(a.name))) {
+        this.unlikeArtist(a.name, false);
+        this.syncNotes.push(`☆ ${a.name} wurde auf einem anderen Gerät abgewählt.`);
+        changed = true;
+      }
+    }
+    // Auf anderem Gerät markiert → hier ebenfalls Titel einmischen
+    for (const r of remote.values()) {
+      if (this.isArtistLiked(r.name)) continue;
+      const n = await this.likeArtist(r.name, { uri: r.uri });
+      this.syncNotes.push(n
+        ? `★ ${r.name} (auf anderem Gerät markiert): ${n} Titel von und mit ${r.name} kommen jetzt in den Fluss.`
+        : `★ ${r.name} (auf anderem Gerät markiert) – gerade keine neuen Titel gefunden.`);
+      changed = true;
+    }
+    this.saveArtists();
+    return changed;
+  }
+
+  /** Stellvertreter-Titel (Künstler als Hauptinterpret) in die Playlist "Rhythmus-Künstler" legen. */
+  private async uploadArtist(a: ArtistEntry, candidates: SpotifyTrack[] = []): Promise<void> {
+    if (!this.artId) return;
+    let rep = candidates.find((t) => norm(t.artists[0]?.name ?? '') === norm(a.name));
+    if (!rep) {
+      const tracks = await sp.searchTracks(`artist:"${a.name}"`, 0);
+      rep = tracks.find((t) => norm(t.artists[0]?.name ?? '') === norm(a.name));
+    }
+    if (!rep) { a.synced = 'local'; return; } // nur als Gastmusiker zu finden → nur auf diesem Gerät
+    await sp.addToPlaylist(this.artId, [rep.uri]);
+    a.uri = rep.uri;
+    a.synced = true;
+    this.saveArtists();
   }
 
   analyzing: Promise<void> | null = null;
@@ -385,9 +499,10 @@ export class Engine {
    * Künstler markieren: bis zu 20 zufällige Titel von oder mit ihm suchen und in den Fluss einreihen.
    * Gibt die Anzahl gefundener Titel zurück.
    */
-  async likeArtist(name: string): Promise<number> {
+  async likeArtist(name: string, fromSync?: { uri: string }): Promise<number> {
     if (this.isArtistLiked(name)) return this.artistPending(name);
     const now = Date.now();
+    const allTracks: SpotifyTrack[] = [];
     // Suche nach dem Künstlernamen findet auch Titel, bei denen er nur mitwirkt (feat.)
     // Bis zu 100 Treffer einsammeln (Seiten à 10), danach zufällig 20 auswählen
     const found = new Map<string, TrackInfo>();
@@ -395,6 +510,7 @@ export class Engine {
     for (let off = 0; off < 100; off += 10) {
       let tracks: SpotifyTrack[] = [];
       try { tracks = await sp.searchTracks(`artist:"${name}"`, off); } catch { break; }
+      allTracks.push(...tracks);
       for (const t of tracks) {
         if (!t.artists.some((a) => norm(a.name) === want)) continue; // nur echte Treffer (von oder mit)
         const id = t.id;
@@ -407,7 +523,7 @@ export class Engine {
       if (tracks.length < 10) break; // letzte Seite erreicht
     }
     const ids = pickRandom([...found.keys()], found.size);
-    await this.loadFeatures(ids);
+    await this.loadFeatures(ids).catch(() => undefined);
     const chosen = ids.filter((id) => this.features.has(id)).slice(0, ARTIST_COUNT);
     // Fehlen Rhythmusdaten, notfalls trotzdem nehmen (Anzeige ohne Balken)
     if (chosen.length < ARTIST_COUNT) {
@@ -416,16 +532,24 @@ export class Engine {
         if (!chosen.includes(id)) chosen.push(id);
       }
     }
-    this.artists.push({ name, addedAt: now, total: chosen.length, served: 0 });
+    const entry: ArtistEntry = { name, addedAt: now, total: chosen.length, served: 0, uri: fromSync?.uri, synced: fromSync ? true : false };
+    this.artists.push(entry);
     this.artistQueue.push(...chosen.map((id) => ({ id, artist: name })));
+    // Für die anderen Geräte in Spotify vermerken
+    if (!fromSync) void this.enqueue(() => this.uploadArtist(entry, allTracks)).catch(() => undefined);
     // Neu eingereiht → Vorauswahl neu mischen, damit die Titel bald kommen
     this.rescore();
     return chosen.length;
   }
 
   /** Markierung aufheben: noch offene Titel dieses Künstlers verschwinden wieder. */
-  unlikeArtist(name: string): void {
+  unlikeArtist(name: string, propagate = true): void {
     const n = norm(name);
+    const entry = this.artists.find((a) => norm(a.name) === n);
+    if (propagate && entry?.uri && this.artId) {
+      const uri = entry.uri;
+      void this.enqueue(() => sp.removeFromPlaylist(this.artId, [uri])).catch(() => undefined);
+    }
     this.artists = this.artists.filter((a) => norm(a.name) !== n);
     this.upcoming = this.upcoming.filter((u) => !(u.reason === 'artist' && norm(u.artist ?? '') === n));
     this.artistQueue = this.artistQueue.filter((q) => norm(q.artist) !== n);
