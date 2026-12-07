@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
 import * as cn from './connect';
+import * as sp from './spotify';
 import type { Device, PlayerState } from './connect';
 import { formatTime } from './embed';
 import Player from './Player';
@@ -157,16 +158,37 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
       .catch(() => undefined);
   }, [refreshDevices]);
 
-  // Status regelmäßig abfragen (sparsam), Position dazwischen hochzählen
+  // Status sparsam abfragen (Spotify bremst sonst mit "429 Too many requests"):
+  // läuft ein Titel ruhig → ca. alle 12 s und gezielt kurz vor dem Ende; pausiert → 20 s; im Hintergrund → 30 s
+  const stateRef = useRef<PlayerState | null>(null);
+  stateRef.current = state;
   useEffect(() => {
-    // Auch im Hintergrund weiter nachsehen (seltener), damit die App am Titelende selbst weiterschaltet
-    let n = 0;
-    const p = setInterval(() => { n++; if (document.visibilityState === 'visible' || n % 3 === 0) void poll(); }, 4000);
+    let timer = 0;
+    let stopped = false;
+    const nextDelay = () => {
+      const rl = sp.rateLimited();
+      if (rl) return rl + 1000;
+      if (document.visibilityState !== 'visible') return 30_000;
+      const st = stateRef.current;
+      if (startedAt.current) return 3000; // Start wird noch geprüft
+      if (st?.isPlaying && moving.current && st.durationMs > 0) {
+        const left = st.durationMs - (st.positionMs + (Date.now() - st.at));
+        if (left < 15_000) return Math.max(2000, left + 1500); // genau zum Titelende nachsehen
+        return Math.min(12_000, left - 10_000);
+      }
+      return st?.isPlaying ? 6000 : 20_000;
+    };
+    const loop = async () => {
+      if (stopped) return;
+      await poll();
+      if (!stopped) timer = window.setTimeout(() => void loop(), nextDelay());
+    };
+    timer = window.setTimeout(() => void loop(), 4000);
     const t = setInterval(() => setTick((x) => x + 1), 500);
     // Zurück in der App (z. B. nach ⏭ im Sperrbildschirm): sofort nachsehen, was läuft
-    const onVisible = () => { if (document.visibilityState === 'visible') void poll(); };
+    const onVisible = () => { if (document.visibilityState === 'visible' && !sp.rateLimited()) void poll(); };
     document.addEventListener('visibilitychange', onVisible);
-    return () => { clearInterval(p); clearInterval(t); document.removeEventListener('visibilitychange', onVisible); };
+    return () => { stopped = true; clearTimeout(timer); clearInterval(t); document.removeEventListener('visibilitychange', onVisible); };
   }, [poll]);
 
   const cmdSeq = useRef(0);
@@ -176,7 +198,7 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
     const seq = ++cmdSeq.current;
     setMsg('');
     if (optimistic) setState((s) => ({ positionMs: 0, durationMs: durationMs ?? 0, isPlaying: true, ...s, ...optimistic, at: Date.now() }));
-    const pollSoon = () => { for (const ms of [1200, 3000, 5500, 7500]) setTimeout(() => void poll(), ms); };
+    const pollSoon = () => { for (const ms of [1500, 4000, 7000]) setTimeout(() => void poll(), ms); };
     try {
       await fn();
       // Nach einem Befehl öfter nachsehen, damit ein hängender Start schnell auffällt
