@@ -1,5 +1,5 @@
 ==================================================================
-  RHYTHMUS-APP  –  Komplette Anleitung (Version 0.16)
+  RHYTHMUS-APP  –  Komplette Anleitung (Version 0.16.1)
 ==================================================================
 
 Die App schlägt dir Titel aus dem ganzen Spotify-Katalog vor –

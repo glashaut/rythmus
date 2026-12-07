@@ -57,6 +57,14 @@ export default function App() {
     setPhase(sp.isLoggedIn() ? 'error' : 'login');
   }, [bump]);
 
+  // Wartezeit-Anzeige während des Starts aktualisieren
+  const [, setBootTick] = useState(0);
+  useEffect(() => {
+    if (phase !== 'loading') return;
+    const t = setInterval(() => setBootTick((x) => x + 1), 1000);
+    return () => clearInterval(t);
+  }, [phase]);
+
   // Netz wieder da → automatisch neu verbinden
   useEffect(() => {
     const onOnline = () => { if (phase === 'error') void boot(); };
@@ -96,6 +104,9 @@ export default function App() {
           <Spinner />
           <p className="muted">{p?.phase ? `${p.phase} … ${p.total ? `${p.done} / ${p.total}` : ''}` : 'Verbinde mit Spotify …'}</p>
           {attempt > 0 && <p className="muted small">Verbindung hakt – neuer Versuch {attempt + 1} von 4 …</p>}
+          {sp.rateLimited() > 0 && (
+            <p className="muted small">⏳ Spotify bremst die App gerade (zu viele Anfragen) – Start in ca. {formatWait(sp.rateLimited())}. Bitte offen lassen, es geht von selbst weiter.</p>
+          )}
         </div>
       </Shell>
     );
@@ -142,6 +153,13 @@ function Shell({ children, right }: { children: ReactNode; right?: ReactNode }) 
       <main>{children}</main>
     </div>
   );
+}
+
+function formatWait(ms: number): string {
+  const sec = Math.ceil(ms / 1000);
+  if (sec < 90) return `${sec} s`;
+  const min = Math.ceil(sec / 60);
+  return min < 90 ? `${min} Minuten` : `${Math.round(min / 60)} Stunden`;
 }
 
 function Spinner() { return <span className="spinner" aria-label="lädt" />; }
@@ -374,7 +392,7 @@ function Discover({ engine, onChange, goSearch }: { engine: Engine; onChange: ()
     </div>
   ) : null;
   const limited = sp.rateLimited();
-  const topNotice = limited ? <>⏳ Spotify bremst gerade (zu viele Anfragen) – noch ca. {Math.ceil(limited / 1000)} s. Nichts geht verloren, Speichern wird nachgeholt.</>
+  const topNotice = limited ? <>⏳ Spotify bremst gerade (zu viele Anfragen) – noch ca. {formatWait(limited)}. Nichts geht verloren, Speichern wird nachgeholt.</>
     : msg ? <span className="error">{msg}</span>
     : note ? <>{note}</>
     : engine.reccoDown ? <>Rhythmus-Dienst gerade nicht erreichbar – Vorschläge kommen vorübergehend ohne Rhythmusdaten.</>
