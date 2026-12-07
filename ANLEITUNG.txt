@@ -1,5 +1,5 @@
 ==================================================================
-  RHYTHMUS-APP  –  Komplette Anleitung (Version 0.15)
+  RHYTHMUS-APP  –  Komplette Anleitung (Version 0.16)
 ==================================================================
 
 Die App schlägt dir Titel aus dem ganzen Spotify-Katalog vor –
@@ -397,6 +397,15 @@ Problem: Am Handy läuft kein Ton / gelber Hinweis "Spotify auf dem
      "Spotify öffnen" tippen (oder die Spotify-App selbst öffnen),
      zurück zur Rhythmus-App wechseln, "Nochmal" tippen.
      Solange Musik läuft, wechseln die Titel danach automatisch.
+
+Problem: "Spotify bremst gerade (zu viele Anfragen)" / Fehler 429
+  -> Spotify begrenzt, wie oft eine eigene App fragen darf. Die App
+     wartet die von Spotify genannte Zeit ab und holt Speichern
+     (Ja, Nein, ♡, Später) danach automatisch nach. Nichts tun.
+  -> Laufen Handy UND PC gleichzeitig, zählen beide zusammen –
+     dann bremst Spotify eher.
+
+Welche Version läuft? Sie steht oben neben "Rhythmus" (z. B. v0.16).
 
 Problem: "Keine Verbindung zu Spotify"
   -> Die App versucht es beim Start selbst bis zu 4-mal und

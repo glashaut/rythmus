@@ -179,12 +179,13 @@ export async function fetchWithTimeout(url: string, init: RequestInit = {}, ms =
 /** Vorübergehender Fehler (Netz weg, Zeitüberschreitung, Server-Störung)? Dann lohnt ein neuer Versuch. */
 export function isTransient(e: unknown): boolean {
   const m = (e as Error)?.message ?? '';
-  return e instanceof TypeError || (e as Error)?.name === 'AbortError' || /\b5\d\d\b|Failed to fetch|Load failed|NetworkError|network/i.test(m);
+  return e instanceof TypeError || (e as Error)?.name === 'AbortError' || /\b5\d\d\b|\b429\b|Failed to fetch|Load failed|NetworkError|network/i.test(m);
 }
 
 /** Verständliche Fehlermeldung für die Anzeige. */
 export function friendlyError(e: unknown): string {
   const m = (e as Error)?.message ?? String(e);
+  if (/429|Too many requests/i.test(m)) return 'Spotify bremst gerade (zu viele Anfragen). Die App wartet kurz und holt alles automatisch nach.';
   if (e instanceof TypeError || (e as Error)?.name === 'AbortError' || /Failed to fetch|Load failed|NetworkError|aborted/i.test(m)) {
     return 'Keine Verbindung – bitte Internet prüfen. Die App versucht es automatisch weiter.';
   }
@@ -204,8 +205,23 @@ async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+// ---------- Spotify-Bremse (429 "Too many requests") ----------
+let cooldownUntil = 0;
+/** Wie lange Spotify noch bremst (ms), 0 = frei. */
+export function rateLimited(): number { return Math.max(0, cooldownUntil - Date.now()); }
+export class RateLimitError extends Error {
+  constructor() { super('Spotify 429: Too many requests'); this.name = 'RateLimitError'; }
+}
+/** Unwichtige Abfragen (Status, Abgleich, Suche im Hintergrund): während der Bremse überspringen statt warten. */
+export const LOW = { low: true } as const;
+
 /** Allgemeiner API-Aufruf mit Token-Erneuerung und Warten bei Ratenbegrenzung (429). */
-export async function api<T>(path: string, init: RequestInit = {}, attempt = 0): Promise<T> {
+export async function api<T>(path: string, init: RequestInit = {}, attempt = 0, opts: { low?: boolean } = {}): Promise<T> {
+  // Bremst Spotify gerade? Unwichtiges sofort auslassen, Wichtiges (Speichern, Abspielen) abwarten
+  if (rateLimited()) {
+    if (opts.low) throw new RateLimitError();
+    await sleep(rateLimited() + 250);
+  }
   const token = await accessToken();
   const res = await withRetry(async () => {
     const r = await fetchWithTimeout(path.startsWith('http') ? path : API + path, {
@@ -217,12 +233,14 @@ export async function api<T>(path: string, init: RequestInit = {}, attempt = 0):
   });
   if (res.status === 401 && attempt === 0) {
     await accessToken(true);
-    return api<T>(path, init, attempt + 1);
+    return api<T>(path, init, attempt + 1, opts);
   }
-  if (res.status === 429 && attempt < 3) {
-    const wait = Number(res.headers.get('Retry-After') ?? '2');
-    await sleep(Math.min(30, Math.max(1, wait)) * 1000);
-    return api<T>(path, init, attempt + 1);
+  if (res.status === 429) {
+    // Spotify nennt die Wartezeit; alle Anfragen der App pausieren so lange
+    const wait = Math.max(2, Number(res.headers.get('Retry-After') ?? '5') || 5);
+    cooldownUntil = Math.max(cooldownUntil, Date.now() + wait * 1000);
+    if (opts.low || attempt >= 5) throw new RateLimitError();
+    return api<T>(path, init, attempt + 1, opts); // wartet oben die Bremse ab, dann neuer Versuch
   }
   if (!res.ok) {
     let msg = '';
@@ -241,9 +259,9 @@ export async function getMe(): Promise<{ id: string; display_name?: string; prod
 }
 
 /** Suche. Seit Februar 2026 liefert Spotify höchstens 10 Treffer pro Anfrage. */
-export async function searchTracks(q: string, offset = 0, limit = 10): Promise<SpotifyTrack[]> {
+export async function searchTracks(q: string, offset = 0, limit = 10, low = false): Promise<SpotifyTrack[]> {
   const params = new URLSearchParams({ q, type: 'track', limit: String(Math.min(10, limit)), offset: String(offset) });
-  const data = await api<{ tracks?: { items: (SpotifyTrack | null)[] } }>(`/search?${params.toString()}`);
+  const data = await api<{ tracks?: { items: (SpotifyTrack | null)[] } }>(`/search?${params.toString()}`, {}, 0, low ? LOW : {});
   return (data.tracks?.items ?? []).filter((t): t is SpotifyTrack => !!t && !!t.id);
 }
 
@@ -254,12 +272,12 @@ export async function getTrack(id: string): Promise<SpotifyTrack> {
 interface PlaylistSummary { id: string; name: string; owner?: { id: string } }
 
 /** Alle Titel einer eigenen Playlist samt Hinzufügedatum (neuer Endpunkt /items). */
-export async function getPlaylistEntries(playlistId: string): Promise<PlaylistEntry[]> {
+export async function getPlaylistEntries(playlistId: string, low = false): Promise<PlaylistEntry[]> {
   const out: PlaylistEntry[] = [];
   let next: string | null = `/playlists/${playlistId}/items?limit=50`;
   while (next) {
     const page: { items: { added_at?: string; item?: SpotifyTrack | null; track?: SpotifyTrack | null }[]; next: string | null } =
-      await api(next);
+      await api(next, {}, 0, low ? LOW : {});
     for (const e of page.items) {
       const t = e.item ?? e.track;
       if (t && t.id && (t as { type?: string }).type !== 'episode') {
@@ -298,8 +316,8 @@ function toEntries(page: SavedPage): PlaylistEntry[] {
 }
 
 /** Eine Seite Lieblingssongs (neueste zuerst). */
-export async function getSavedTracksPage(offset = 0, limit = 50): Promise<{ entries: PlaylistEntry[]; total: number }> {
-  const page = await api<SavedPage>(`/me/tracks?limit=${limit}&offset=${offset}`);
+export async function getSavedTracksPage(offset = 0, limit = 50, low = false): Promise<{ entries: PlaylistEntry[]; total: number }> {
+  const page = await api<SavedPage>(`/me/tracks?limit=${limit}&offset=${offset}`, {}, 0, low ? LOW : {});
   return { entries: toEntries(page), total: page.total ?? page.items.length };
 }
 
@@ -364,6 +382,6 @@ export async function removeFromLibrary(uris: string[]): Promise<void> {
 /** Sind diese Titel in den Lieblingssongs? (GET /me/library/contains mit URIs, seit Feb. 2026) */
 export async function libraryContains(uris: string[]): Promise<boolean[]> {
   if (!uris.length) return [];
-  const r = await api<boolean[] | null>(`/me/library/contains?uris=${encodeURIComponent(uris.join(','))}`);
+  const r = await api<boolean[] | null>(`/me/library/contains?uris=${encodeURIComponent(uris.join(','))}`, {}, 0, LOW);
   return Array.isArray(r) ? r : uris.map(() => false);
 }

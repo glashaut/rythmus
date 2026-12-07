@@ -1,7 +1,7 @@
 // Ganze Titel abspielen (Premium): Fernsteuerung über Spotify Connect.
 // Spielt auf jedem Spotify-Gerät: Spotify-App am Handy, Spotify-Programm am PC,
 // open.spotify.com im Browser, Lautsprecher – oder direkt in diesem Browser (Web Playback SDK, nur PC).
-import { api, friendlyError, getAccessToken, isTransient } from './spotify';
+import { api, friendlyError, getAccessToken, isTransient, LOW } from './spotify';
 
 export interface Device { id: string; name: string; type: string; isActive: boolean; isBrowser?: boolean }
 export interface PlayerState { deviceId?: string; trackId?: string; trackName?: string; trackArtists?: string; positionMs: number; durationMs: number; isPlaying: boolean; at: number }
@@ -13,7 +13,7 @@ export const saveDeviceId = (id: string): void => { try { localStorage.setItem(K
 let browserDeviceId: string | null = null;
 
 export async function getDevices(): Promise<Device[]> {
-  const r = await api<{ devices?: { id: string | null; name: string; type: string; is_active: boolean; is_restricted?: boolean }[] } | null>('/me/player/devices');
+  const r = await api<{ devices?: { id: string | null; name: string; type: string; is_active: boolean; is_restricted?: boolean }[] } | null>('/me/player/devices', {}, 0, LOW);
   return (r?.devices ?? [])
     .filter((d) => d.id && !d.is_restricted)
     .map((d) => ({ id: d.id as string, name: d.name, type: d.type, isActive: d.is_active, isBrowser: d.id === browserDeviceId }));
@@ -34,7 +34,7 @@ export async function getState(): Promise<PlayerState | null> {
   const r = await api<{
     device?: { id?: string }; is_playing?: boolean; progress_ms?: number | null;
     item?: { id?: string; duration_ms?: number; name?: string; artists?: { name: string }[]; linked_from?: { id?: string } | null } | null;
-  } | null>('/me/player');
+  } | null>('/me/player', {}, 0, LOW);
   if (!r) return null;
   return {
     deviceId: r.device?.id,
@@ -79,7 +79,7 @@ export function isRestriction(e: unknown): boolean {
 
 /** Verständliche Meldung für typische Connect-Fehler. */
 export function explain(e: unknown): string {
-  if (isTransient(e)) return friendlyError(e);
+  if (isTransient(e) || /429/.test((e as Error)?.message ?? '')) return friendlyError(e);
   const m = (e as Error)?.message ?? String(e);
   if (/404/.test(m)) return 'Das Gerät ist nicht mehr erreichbar. Öffne Spotify dort kurz und tippe auf ⟳.';
   if (/403/.test(m) && /premium/i.test(m)) return 'Spotify meldet: Für die Steuerung ist Premium nötig. Bitte mit dem Premium-Konto anmelden.';

@@ -4,6 +4,7 @@ import { Engine, type Suggestion, type TrackInfo } from './engine';
 import type { Features } from './rhythm';
 import ConnectPlayer from './ConnectPlayer';
 import { unlockBrowserAudio } from './connect';
+import { VERSION } from './version';
 
 type Phase = 'setup' | 'login' | 'loading' | 'ready' | 'error';
 type Tab = 'discover' | 'favorites' | 'search';
@@ -135,7 +136,7 @@ function Shell({ children, right }: { children: ReactNode; right?: ReactNode }) 
   return (
     <div className="app">
       <header>
-        <h1><span className="logo">◉</span> Rhythmus</h1>
+        <h1><span className="logo">◉</span> Rhythmus <span className="version">v{VERSION}</span></h1>
         {right}
       </header>
       <main>{children}</main>
@@ -252,12 +253,18 @@ function Discover({ engine, onChange, goSearch }: { engine: Engine; onChange: ()
     const run = () => {
       engine.syncNow().then((changed) => { if (changed) onChange(); }).catch(() => undefined);
     };
-    const t = setInterval(() => { if (document.visibilityState === 'visible') run(); }, 120_000);
+    const t = setInterval(() => { if (document.visibilityState === 'visible') run(); }, 300_000);
     const onVis = () => { if (document.visibilityState === 'visible') run(); };
     document.addEventListener('visibilitychange', onVis);
     window.addEventListener('focus', onVis);
     return () => { clearInterval(t); document.removeEventListener('visibilitychange', onVis); window.removeEventListener('focus', onVis); };
   }, [engine, onChange]);
+  // Während Spotify bremst, Hinweis jede Sekunde aktualisieren
+  const [, setLimitTick] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => { if (sp.rateLimited()) setLimitTick((x) => x + 1); }, 1000);
+    return () => clearInterval(t);
+  }, []);
   // Meldungen aus dem Abgleich anzeigen (z. B. "Künstler auf anderem Gerät markiert")
   useEffect(() => {
     if (engine.syncNotes.length) setNote(engine.syncNotes.splice(0).join(' '));
@@ -278,7 +285,7 @@ function Discover({ engine, onChange, goSearch }: { engine: Engine; onChange: ()
         setHearted(info?.title ? `„${info.title}“` : 'Ein Titel');
       }).catch(() => undefined);
     };
-    const t = setInterval(check, 30_000);
+    const t = setInterval(check, 90_000);
     document.addEventListener('visibilitychange', check);
     return () => { clearInterval(t); document.removeEventListener('visibilitychange', check); };
   }, [engine, onChange]);
@@ -366,7 +373,9 @@ function Discover({ engine, onChange, goSearch }: { engine: Engine; onChange: ()
       })}
     </div>
   ) : null;
-  const topNotice = msg ? <span className="error">{msg}</span>
+  const limited = sp.rateLimited();
+  const topNotice = limited ? <>⏳ Spotify bremst gerade (zu viele Anfragen) – noch ca. {Math.ceil(limited / 1000)} s. Nichts geht verloren, Speichern wird nachgeholt.</>
+    : msg ? <span className="error">{msg}</span>
     : note ? <>{note}</>
     : engine.reccoDown ? <>Rhythmus-Dienst gerade nicht erreichbar – Vorschläge kommen vorübergehend ohne Rhythmusdaten.</>
     : hearted ? <>♥ {hearted} in Spotify gespeichert – zählt als „Ja“.</>

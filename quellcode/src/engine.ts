@@ -269,13 +269,15 @@ export class Engine {
    */
   async syncNow(force = false): Promise<boolean> {
     if (!force && Date.now() - this.lastSync < 20_000) return false;
+    if (sp.rateLimited()) return false;
     this.lastSync = Date.now();
     let changed = false;
     await this.enqueue(async () => {
+      if (sp.rateLimited()) return; // Spotify bremst → Abgleich später
       const [rej, post, first] = await Promise.all([
-        sp.getPlaylistEntries(this.rejId),
-        sp.getPlaylistEntries(this.postId),
-        sp.getSavedTracksPage(0),
+        sp.getPlaylistEntries(this.rejId, true),
+        sp.getPlaylistEntries(this.postId, true),
+        sp.getSavedTracksPage(0, 50, true),
       ]);
       const sig = (m: Map<string, { at: number }>) => [...m.entries()].map(([id, v]) => id + v.at).sort().join();
       const before = sig(this.dislikes) + '|' + sig(this.postponed);
@@ -301,8 +303,8 @@ export class Engine {
 
   /** Künstler-Markierungen über die Playlist "Rhythmus-Künstler" abgleichen. */
   private async syncArtists(): Promise<boolean> {
-    if (!this.artId) return false;
-    const entries = await sp.getPlaylistEntries(this.artId);
+    if (!this.artId || sp.rateLimited()) return false;
+    const entries = await sp.getPlaylistEntries(this.artId, true);
     const remote = new Map<string, { name: string; uri: string; at: number }>();
     for (const e of entries) {
       const name = e.track.artists?.[0]?.name;
@@ -429,8 +431,8 @@ export class Engine {
     for (let k = 0; k < 4; k++) {
       const { q, maxOffset } = randomCatalogQuery();
       const offset = Math.floor(Math.random() * (maxOffset / 10)) * 10;
-      tasks.push(sp.searchTracks(q, offset).then(async (tracks) => {
-        if (!tracks.length && offset > 0) tracks = await sp.searchTracks(q, 0);
+      tasks.push(sp.searchTracks(q, offset, 10, true).then(async (tracks) => {
+        if (!tracks.length && offset > 0) tracks = await sp.searchTracks(q, 0, 10, true);
         for (const t of tracks) { this.info.set(t.id, infoFromTrack(t)); candidates.add(t.id); }
       }).catch(() => undefined));
     }

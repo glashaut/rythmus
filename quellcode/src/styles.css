@@ -171,3 +171,4 @@ a.link { margin: 4px 0 0; }
 .actions { grid-template-columns: auto 1fr auto 1fr; }
 .actions .undo { background: transparent; border: 1px solid var(--line); font-weight: 400; padding: 12px 12px; font-size: 1.1rem; }
 .badge.revisit { color: #c79bff; }
+.version { font-size: .7rem; font-weight: 400; color: var(--muted); margin-left: 4px; }
