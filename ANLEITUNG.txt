@@ -1,5 +1,5 @@
 ==================================================================
-  RHYTHMUS-APP  –  Komplette Anleitung (Version 0.14)
+  RHYTHMUS-APP  –  Komplette Anleitung (Version 0.15)
 ==================================================================
 
 Die App schlägt dir Titel aus dem ganzen Spotify-Katalog vor –
@@ -272,6 +272,16 @@ Reiter "Entdecken"
     Nochmal tippen (★ -> ☆) hebt die Markierung auf, offene Titel
     verschwinden wieder. Die Liste markierter Künstler steht im
     Reiter "Favoriten".
+    Markierte Künstler gelten auf allen Geräten: Sie stehen in der
+    privaten Spotify-Playlist "Rhythmus-Künstler" (je ein Titel pro
+    Künstler). Markierst du am Handy, mischt auch der PC die Titel
+    ein und meldet "★ Name (auf anderem Gerät markiert)".
+
+Abgleich zwischen Handy und PC:
+  Die App gleicht alle 2 Minuten und beim Zurückkehren in die App mit
+  Spotify ab: markierte Künstler, Abgelehnt, Später und neue
+  Lieblingssongs. Was nur auf dem Gerät bleibt: die kurze
+  "Nochmal zur Auswahl"-Liste und der Zurück-Verlauf.
   - Ja / Nein: speichert die Bewertung und startet sofort den
     nächsten Titel.
   - Später: Titel ruht ca. 3 Monate (siehe oben), nächster Titel.
@@ -443,8 +453,8 @@ Problem: Fehler bleibt
         verschiedene Rhythmen, die du magst, erhalten.
       * Ein Nein zählt nach 14 Tagen nur noch halb.
       * Etwa jeder 7. Vorschlag ist bewusst ein Ausreißer.
-  - Gespeichert wird bei Spotify (Lieblingssongs, Playlist
-    "Rhythmus-Abgelehnt"). Im Browser liegen nur die Client ID,
+  - Gespeichert wird bei Spotify (Lieblingssongs, Playlists
+    "Rhythmus-Abgelehnt", "Rhythmus-Später", "Rhythmus-Künstler"). Im Browser liegen nur die Client ID,
     die Anmeldung und ein Zwischenspeicher der Rhythmusdaten.
     Die Windows-Version sichert diese zusätzlich in
     %APPDATA%\Rhythmus\daten.json.

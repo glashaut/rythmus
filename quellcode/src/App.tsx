@@ -247,6 +247,22 @@ function Discover({ engine, onChange, goSearch }: { engine: Engine; onChange: ()
     if (s) { setStartAt(0); posRef.current = 0; setAutoplay(false); setCurrent(s); onChange(); }
   }, [engine, onChange]);
 
+  // Abgleich mit den anderen Geräten (Künstler, Abgelehnt, Später, neue Favoriten)
+  useEffect(() => {
+    const run = () => {
+      engine.syncNow().then((changed) => { if (changed) onChange(); }).catch(() => undefined);
+    };
+    const t = setInterval(() => { if (document.visibilityState === 'visible') run(); }, 120_000);
+    const onVis = () => { if (document.visibilityState === 'visible') run(); };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('focus', onVis);
+    return () => { clearInterval(t); document.removeEventListener('visibilitychange', onVis); window.removeEventListener('focus', onVis); };
+  }, [engine, onChange]);
+  // Meldungen aus dem Abgleich anzeigen (z. B. "Künstler auf anderem Gerät markiert")
+  useEffect(() => {
+    if (engine.syncNotes.length) setNote(engine.syncNotes.splice(0).join(' '));
+  });
+
   // ♥ in Spotify (z. B. im Sperrbildschirm) zählt als Ja
   const recent = useRef<string[]>([]);
   useEffect(() => {
