@@ -172,3 +172,15 @@ a.link { margin: 4px 0 0; }
 .actions .undo { background: transparent; border: 1px solid var(--line); font-weight: 400; padding: 12px 12px; font-size: 1.1rem; }
 .badge.revisit { color: #c79bff; }
 .version { font-size: .7rem; font-weight: 400; color: var(--muted); margin-left: 4px; }
+.diag { margin-top: 16px; font-size: .8rem; color: var(--muted); }
+.diag summary { cursor: pointer; padding: 6px 0; }
+.diag ul { list-style: none; padding: 0; margin: 4px 0; }
+.diag li { padding: 3px 0; border-bottom: 1px solid var(--line); color: var(--text); }
+.diag-actions { display: flex; gap: 6px; margin: 6px 0; flex-wrap: wrap; }
+.diag li { font-family: ui-monospace, Consolas, monospace; font-size: .72rem; white-space: pre-wrap; word-break: break-word; }
+.diag li.warn { color: var(--explore); }
+.diag li.error { color: var(--no); }
+.header-actions { display: flex; gap: 10px; align-items: center; }
+.header-actions .on { color: var(--accent); }
+.diag-title { font-size: 1rem; margin: 4px 0 6px; }
+.diag-title .small { font-weight: 400; }

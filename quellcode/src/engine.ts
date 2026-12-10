@@ -2,6 +2,7 @@
 // Lernstand = deine Spotify-Lieblingssongs (Ja) + private Playlist "Rhythmus-Abgelehnt" (Nein).
 // Dadurch ist alles auf Handy und PC automatisch gleich.
 import * as sp from './spotify';
+import { log } from './log';
 import type { SpotifyTrack } from './spotify';
 import { getFeatures, getRecommendations } from './reccobeats';
 import { addLater, ARTIST_COUNT, artistTurn, dueLater, laterExhausted, mayResuggest, monthsAgo, pickNext, REVISIT, revisitTurn, score, type Features, type LaterEntry, type Pick, type Rated, type Scored } from './rhythm';
@@ -86,6 +87,8 @@ const norm = (s: string) => s.trim().toLowerCase();
 const K_REVISIT_SHOWN = 'rz.revisitShown';
 const K_LIKES_CACHE = 'rz.likesCache';
 const K_PLAYLISTS = 'rz.playlists';
+const K_FULL_SYNC = 'rz.fullSyncAt';
+const FULL_SYNC_EVERY = 24 * 3600_000; // komplette Favoritenliste höchstens einmal am Tag abgleichen
 type CachedLike = [id: string, title: string, artists: string, image: string, durationMs: number, at: number];
 interface PlaylistIds { meId: string; rej: string; post: string; art?: string; oldFav?: string | null }
 const REJ_DESC = 'Abgelehnte Vorschläge, kommen nach ca. 3 Monaten wieder (Rhythmus-App)';
@@ -181,6 +184,7 @@ export class Engine {
    * der Abgleich mit Spotify läuft danach im Hintergrund.
    */
   async init(): Promise<void> {
+    log('info', 'Start', 'Verbinde mit Spotify …');
     const cached = loadJson<{ items?: CachedLike[] } | null>(K_LIKES_CACHE, null);
     for (const [id, title, artists, image, durationMs, at] of cached?.items ?? []) {
       const info: TrackInfo = { id, uri: `spotify:track:${id}`, title, artists, artistList: artists ? artists.split(', ') : [], image: image || undefined, durationMs: durationMs || undefined };
@@ -217,6 +221,7 @@ export class Engine {
     if (firstLikes) this.applyEntries(this.likes, firstLikes.entries);
 
     // Nur das Nötigste vorab analysieren (meist schon im Speicher), der Rest im Hintergrund
+    log('info', 'Start', `Bereit: ${this.likes.size} Lieblingssongs, ${this.dislikes.size} abgelehnt, ${this.postponed.size} verschoben${haveCache ? ' (aus Gerätespeicher)' : ''}`);
     const likeIds = [...this.likes.entries()].sort((a, b) => b[1].at - a[1].at).map(([id]) => id);
     try {
       await this.loadFeatures([...this.dislikes.keys(), ...this.postponed.keys(), ...likeIds.slice(0, 50)]);
@@ -228,16 +233,30 @@ export class Engine {
   /** Hintergrund: alle Lieblingssongs mit Spotify abgleichen, alte Playlist übernehmen, Rest analysieren. */
   private async backgroundSync(pl: PlaylistIds): Promise<void> {
     const started = Date.now();
+    const lastFull = loadJson<number>(K_FULL_SYNC, 0);
     try {
-      const all = await sp.getSavedTracks((d, t) => this.setProgress('Lieblingssongs abgleichen', d, t));
-      const fresh = new Map<string, { info: TrackInfo; at: number }>();
-      this.applyEntries(fresh, all);
-      // Während des Abgleichs neu gespeicherte Titel behalten
-      this.likes.forEach((v, id) => { if (v.at >= started && !fresh.has(id)) fresh.set(id, v); });
-      this.likes = fresh;
+      if (!this.likes.size || started - lastFull > FULL_SYNC_EVERY) {
+        // Komplett: erkennt auch gelöschte Favoriten (höchstens einmal am Tag)
+        const all = await sp.getSavedTracks((d, t) => this.setProgress('Lieblingssongs abgleichen', d, t));
+        const fresh = new Map<string, { info: TrackInfo; at: number }>();
+        this.applyEntries(fresh, all);
+        // Während des Abgleichs neu gespeicherte Titel behalten
+        this.likes.forEach((v, id) => { if (v.at >= started && !fresh.has(id)) fresh.set(id, v); });
+        this.likes = fresh;
+        saveJson(K_FULL_SYNC, started);
+      } else {
+        // Schnell: nur neue Favoriten (neueste zuerst, bis bekannte Titel kommen)
+        for (let off = 0; off < 500; off += 50) {
+          const page = await sp.getSavedTracksPage(off, 50, true);
+          const fresh = page.entries.filter((e) => !this.likes.has(e.track.id));
+          this.applyEntries(this.likes, fresh);
+          if (fresh.length < page.entries.length || page.entries.length < 50) break;
+        }
+      }
       this.saveLikesCache();
       this.rescore();
     } catch { /* offline o. Ä.: mit dem gespeicherten Stand weiterarbeiten */ }
+    this.setProgress('', 0, 0);
 
     // Titel aus der alten Playlist "Rhythmus-Favoriten" einmalig als Lieblingssongs speichern
     if (pl.oldFav) {
@@ -268,7 +287,7 @@ export class Engine {
    * Wartet, bis eigene Schreibvorgänge erledigt sind, damit nichts überschrieben wird.
    */
   async syncNow(force = false): Promise<boolean> {
-    if (!force && Date.now() - this.lastSync < 20_000) return false;
+    if (!force && Date.now() - this.lastSync < 120_000) return false;
     if (sp.rateLimited()) return false;
     this.lastSync = Date.now();
     let changed = false;
@@ -326,6 +345,7 @@ export class Engine {
       if (a.synced === true && !remote.has(norm(a.name))) {
         this.unlikeArtist(a.name, false);
         this.syncNotes.push(`☆ ${a.name} wurde auf einem anderen Gerät abgewählt.`);
+        log('info', 'Abgleich', `Künstler ${a.name} auf anderem Gerät abgewählt`);
         changed = true;
       }
     }
@@ -333,6 +353,7 @@ export class Engine {
     for (const r of remote.values()) {
       if (this.isArtistLiked(r.name)) continue;
       const n = await this.likeArtist(r.name, { uri: r.uri });
+      log('info', 'Abgleich', `Künstler ${r.name} auf anderem Gerät markiert – ${n} Titel eingereiht`);
       this.syncNotes.push(n
         ? `★ ${r.name} (auf anderem Gerät markiert): ${n} Titel von und mit ${r.name} kommen jetzt in den Fluss.`
         : `★ ${r.name} (auf anderem Gerät markiert) – gerade keine neuen Titel gefunden.`);
@@ -427,12 +448,14 @@ export class Engine {
       }).catch(() => undefined));
     }
 
-    // 4 Zufallsstichproben aus dem gesamten Katalog
-    for (let k = 0; k < 4; k++) {
+    // 3 Zufallsstichproben aus dem gesamten Katalog (sparsam: jede Suche ist eine Spotify-Anfrage)
+    for (let k = 0; k < 3; k++) {
       const { q, maxOffset } = randomCatalogQuery();
       const offset = Math.floor(Math.random() * (maxOffset / 10)) * 10;
-      tasks.push(sp.searchTracks(q, offset, 10, true).then(async (tracks) => {
-        if (!tracks.length && offset > 0) tracks = await sp.searchTracks(q, 0, 10, true);
+      // Ist der Vorrat leer, sind die Suchen wichtig (sonst gäbe es keinen Vorschlag), ansonsten verzichtbar
+      const low = this.pool.length + this.upcoming.length >= 3;
+      tasks.push(sp.searchTracks(q, offset, 10, low).then(async (tracks) => {
+        if (!tracks.length && offset > 0) tracks = await sp.searchTracks(q, 0, 10, low);
         for (const t of tracks) { this.info.set(t.id, infoFromTrack(t)); candidates.add(t.id); }
       }).catch(() => undefined));
     }
@@ -442,7 +465,10 @@ export class Engine {
     try {
       await this.loadFeatures(fresh);
       this.reccoDown = false;
-    } catch { this.reccoDown = true; }
+    } catch {
+      if (!this.reccoDown) log('warn', 'Rhythmus', 'Notbetrieb: Vorschläge vorübergehend ohne Rhythmusdaten');
+      this.reccoDown = true;
+    }
     const likes = this.rated(this.likes);
     const dislikes = this.rated(this.dislikes);
     for (const id of fresh) {
@@ -503,13 +529,14 @@ export class Engine {
    */
   async likeArtist(name: string, fromSync?: { uri: string }): Promise<number> {
     if (this.isArtistLiked(name)) return this.artistPending(name);
+    if (!fromSync) log('info', 'Künstler', `Künstler markiert: ${name}`);
     const now = Date.now();
     const allTracks: SpotifyTrack[] = [];
     // Suche nach dem Künstlernamen findet auch Titel, bei denen er nur mitwirkt (feat.)
-    // Bis zu 100 Treffer einsammeln (Seiten à 10), danach zufällig 20 auswählen
+    // Bis zu 50 Treffer einsammeln (5 Seiten à 10), danach zufällig 20 auswählen
     const found = new Map<string, TrackInfo>();
     const want = norm(name);
-    for (let off = 0; off < 100; off += 10) {
+    for (let off = 0; off < 50; off += 10) {
       let tracks: SpotifyTrack[] = [];
       try { tracks = await sp.searchTracks(`artist:"${name}"`, off); } catch { break; }
       allTracks.push(...tracks);
@@ -623,6 +650,7 @@ export class Engine {
    */
   postpone(info: TrackInfo): Promise<void> {
     if (this.likes.has(info.id)) return Promise.resolve();
+    log('info', 'Bewertung', `Später (3 Monate Pause): ${info.title} – ${info.artists}`);
     const wasPostponed = this.postponed.has(info.id);
     const wasDisliked = this.dislikes.has(info.id);
     this.info.set(info.id, info);
@@ -662,6 +690,7 @@ export class Engine {
   undo(shown: Suggestion | null): UndoEntry | null {
     const e = this.undoStack.pop();
     if (!e) return null;
+    log('info', 'Bewertung', `Zurück: ${e.kind} für ${e.s.title} rückgängig`);
     const { s, prev } = e;
     const id = s.id;
     const uri = s.uri || `spotify:track:${id}`;
@@ -875,6 +904,7 @@ export class Engine {
    * Ja → Spotify-Lieblingssongs, Nein → Playlist "Rhythmus-Abgelehnt". Das Speichern läuft im Hintergrund. Das zurückgegebene Promise meldet Speicherfehler.
    */
   rate(info: TrackInfo, yes: boolean): Promise<void> {
+    log('info', 'Bewertung', `${yes ? 'Ja/♥' : 'Nein'}: ${info.title} – ${info.artists}`);
     const wasLiked = this.likes.has(info.id);
     const wasDisliked = this.dislikes.has(info.id);
     const wasPostponed = this.postponed.has(info.id);

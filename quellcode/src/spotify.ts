@@ -1,3 +1,4 @@
+import { log } from './log';
 // Spotify-Anbindung: Anmeldung (OAuth mit PKCE, ohne Server) und die Web-API-Aufrufe,
 // die für Development-Mode-Apps seit Februar 2026 noch erlaubt sind.
 
@@ -137,7 +138,8 @@ async function requestToken(body: Record<string, string>): Promise<Token> {
   });
   if (!res.ok) {
     // Nur abmelden, wenn Spotify die Anmeldung wirklich ablehnt – nicht bei Störungen oder Netzproblemen
-    if (body.grant_type === 'refresh_token' && (res.status === 400 || res.status === 401)) logout();
+    log('error', 'Anmeldung', `Token-Anfrage abgelehnt (${res.status})`);
+    if (body.grant_type === 'refresh_token' && (res.status === 400 || res.status === 401)) { logout(); log('warn', 'Anmeldung', 'Abgemeldet – Spotify hat die Anmeldung abgelehnt'); }
     throw new Error(`Token-Anfrage fehlgeschlagen (${res.status}).`);
   }
   const data = (await res.json()) as { access_token: string; refresh_token?: string; expires_in: number; scope?: string };
@@ -199,7 +201,11 @@ async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
   const waits = [1000, 3000];
   for (let i = 0; ; i++) {
     try { return await fn(); } catch (e) {
-      if (i >= waits.length || !isTransient(e)) throw e;
+      if (i >= waits.length || !isTransient(e)) {
+        if (isTransient(e)) log('error', 'Netz', `Keine Antwort nach ${i + 1} Versuchen: ${(e as Error).message}`);
+        throw e;
+      }
+      log('warn', 'Netz', `Verbindungsproblem (${(e as Error).message}) – neuer Versuch in ${waits[i] / 1000} s`);
       await sleep(waits[i]);
     }
   }
@@ -215,6 +221,27 @@ export class RateLimitError extends Error {
 /** Unwichtige Abfragen (Status, Abgleich, Suche im Hintergrund): während der Bremse überspringen statt warten. */
 export const LOW = { low: true } as const;
 
+// ---------- Eigene Drosselung: Spotify soll nie eine Häufung sehen ----------
+const BUDGET = { windowMs: 30_000, max: 30, lowMax: 20 }; // Start braucht kurz mehr, danach bleibt die App weit darunter
+const sent: number[] = [];
+let totalSent = 0;
+function used(): number {
+  const cut = Date.now() - BUDGET.windowMs;
+  while (sent.length && sent[0] < cut) sent.shift();
+  return sent.length;
+}
+/** Anzahl Spotify-Anfragen seit dem Start (für Tests/Diagnose). */
+export function requestCount(): number { return totalSent; }
+/** Platz im Budget abwarten bzw. (bei Unwichtigem) gleich aufgeben. */
+async function takeBudget(low: boolean): Promise<void> {
+  for (;;) {
+    const n = used();
+    if (n < (low ? BUDGET.lowMax : BUDGET.max)) { sent.push(Date.now()); totalSent++; return; }
+    if (low) throw new RateLimitError();
+    await sleep(sent[0] + BUDGET.windowMs - Date.now() + 50);
+  }
+}
+
 /** Allgemeiner API-Aufruf mit Token-Erneuerung und Warten bei Ratenbegrenzung (429). */
 export async function api<T>(path: string, init: RequestInit = {}, attempt = 0, opts: { low?: boolean } = {}): Promise<T> {
   // Bremst Spotify gerade? Unwichtiges sofort auslassen, Wichtiges (Speichern, Abspielen) abwarten
@@ -222,6 +249,7 @@ export async function api<T>(path: string, init: RequestInit = {}, attempt = 0, 
     if (opts.low) throw new RateLimitError();
     await sleep(rateLimited() + 250);
   }
+  await takeBudget(!!opts.low);
   const token = await accessToken();
   const res = await withRetry(async () => {
     const r = await fetchWithTimeout(path.startsWith('http') ? path : API + path, {
@@ -239,12 +267,14 @@ export async function api<T>(path: string, init: RequestInit = {}, attempt = 0, 
     // Spotify nennt die Wartezeit; alle Anfragen der App pausieren so lange
     const wait = Math.max(2, Number(res.headers.get('Retry-After') ?? '5') || 5);
     cooldownUntil = Math.max(cooldownUntil, Date.now() + wait * 1000);
+    log('warn', 'Spotify', `Spotify bremst (429), Wartezeit ${wait} s – ${init.method ?? 'GET'} ${path.replace(API, '').split('?')[0]} (Anfragen der letzten 30 s: ${used()})`);
     if (opts.low || attempt >= 5) throw new RateLimitError();
     return api<T>(path, init, attempt + 1, opts); // wartet oben die Bremse ab, dann neuer Versuch
   }
   if (!res.ok) {
     let msg = '';
     try { msg = ((await res.json()) as { error?: { message?: string } }).error?.message ?? ''; } catch { /* kein JSON */ }
+    log(res.status === 404 || res.status === 403 ? 'warn' : 'error', 'Spotify', `${init.method ?? 'GET'} ${path.replace(API, '').split('?')[0]} → ${res.status}${msg ? ` (${msg})` : ''}`);
     throw new Error(`Spotify ${res.status}${msg ? `: ${msg}` : ''}`);
   }
   // Spotify antwortet auf Player-Befehle teils mit leerem Body, teils mit kurzem Text (kein JSON) – beides ist Erfolg
@@ -382,6 +412,6 @@ export async function removeFromLibrary(uris: string[]): Promise<void> {
 /** Sind diese Titel in den Lieblingssongs? (GET /me/library/contains mit URIs, seit Feb. 2026) */
 export async function libraryContains(uris: string[]): Promise<boolean[]> {
   if (!uris.length) return [];
-  const r = await api<boolean[] | null>(`/me/library/contains?uris=${encodeURIComponent(uris.join(','))}`, {}, 0, LOW);
+  const r = await api<boolean[] | null>(`/me/library/contains?uris=${encodeURIComponent(uris.join(','))}`);
   return Array.isArray(r) ? r : uris.map(() => false);
 }

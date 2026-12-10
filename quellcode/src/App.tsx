@@ -4,10 +4,11 @@ import { Engine, type Suggestion, type TrackInfo } from './engine';
 import type { Features } from './rhythm';
 import ConnectPlayer from './ConnectPlayer';
 import { unlockBrowserAudio } from './connect';
+import { clearLog, formatEntry, log, logEntries, logText } from './log';
 import { VERSION } from './version';
 
 type Phase = 'setup' | 'login' | 'loading' | 'ready' | 'error';
-type Tab = 'discover' | 'favorites' | 'search';
+type Tab = 'discover' | 'favorites' | 'search' | 'log';
 
 export default function App() {
   const [phase, setPhase] = useState<Phase>(() => (!sp.getClientId() ? 'setup' : 'loading'));
@@ -20,6 +21,7 @@ export default function App() {
   const [attempt, setAttempt] = useState(0);
   const boot = useCallback(async () => {
     setPhase('loading');
+    log('info', 'Start', `Rhythmus ${VERSION} startet (${/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) ? 'Handy' : 'PC'}${location.hostname === '127.0.0.1' ? ', Windows-Programm/lokal' : ''})`);
     try {
       await sp.handleRedirect();
     } catch (e) {
@@ -53,9 +55,21 @@ export default function App() {
         if (!sp.isTransient(e)) break;
       }
     }
+    log('error', 'Start', `Start fehlgeschlagen: ${(lastErr as Error)?.message ?? lastErr}`);
     setError(sp.friendlyError(lastErr));
     setPhase(sp.isLoggedIn() ? 'error' : 'login');
   }, [bump]);
+
+  // Alle 5 Minuten festhalten, wie viele Anfragen an Spotify gingen
+  useEffect(() => {
+    let last = sp.requestCount();
+    const t = setInterval(() => {
+      const n = sp.requestCount();
+      log('info', 'Anfragen', `Spotify-Anfragen in den letzten 5 Minuten: ${n - last}`);
+      last = n;
+    }, 300_000);
+    return () => clearInterval(t);
+  }, []);
 
   // Wartezeit-Anzeige während des Starts aktualisieren
   const [, setBootTick] = useState(0);
@@ -128,7 +142,14 @@ export default function App() {
   const engine = engineRef.current;
   return (
     <Shell
-      right={<button className="link small" onClick={() => { sp.logout(); setPhase('login'); }}>Abmelden</button>}
+      right={
+        <span className="header-actions">
+          <button className={`link small ${tab === 'log' ? 'on' : ''}`} onClick={() => setTab(tab === 'log' ? 'discover' : 'log')}>
+            {tab === 'log' ? '← Zurück' : 'Protokoll'}
+          </button>
+          <button className="link small" onClick={() => { sp.logout(); setPhase('login'); }}>Abmelden</button>
+        </span>
+      }
     >
       <nav className="tabs">
         <button className={tab === 'discover' ? 'on' : ''} onClick={() => setTab('discover')}>Entdecken</button>
@@ -139,6 +160,7 @@ export default function App() {
       <div hidden={tab !== 'discover'}><Discover engine={engine} onChange={bump} goSearch={() => setTab('search')} /></div>
       {tab === 'favorites' && <Favorites engine={engine} onChange={bump} version={version} />}
       {tab === 'search' && <Search engine={engine} onChange={bump} />}
+      {tab === 'log' && <SystemLog />}
     </Shell>
   );
 }
@@ -230,6 +252,7 @@ function Discover({ engine, onChange, goSearch }: { engine: Engine; onChange: ()
         retryCount.current = 0;
       }
     } catch (e) {
+      log('error', 'Vorschlag', `Kein neuer Vorschlag: ${(e as Error).message}`);
       setMsg(sp.friendlyError(e));
     } finally { setLoading(false); }
     if (!ok) {
@@ -271,7 +294,7 @@ function Discover({ engine, onChange, goSearch }: { engine: Engine; onChange: ()
     const run = () => {
       engine.syncNow().then((changed) => { if (changed) onChange(); }).catch(() => undefined);
     };
-    const t = setInterval(() => { if (document.visibilityState === 'visible') run(); }, 300_000);
+    const t = setInterval(() => { if (document.visibilityState === 'visible') run(); }, 600_000);
     const onVis = () => { if (document.visibilityState === 'visible') run(); };
     document.addEventListener('visibilitychange', onVis);
     window.addEventListener('focus', onVis);
@@ -294,18 +317,20 @@ function Discover({ engine, onChange, goSearch }: { engine: Engine; onChange: ()
     if (current && !recent.current.includes(current.id)) recent.current = [current.id, ...recent.current].slice(0, 25);
   }, [current]);
   useEffect(() => {
+    // ♥-Prüfung nur beim Zurückkehren in die App, höchstens alle 2 Minuten (spart Anfragen)
+    let last = 0;
     const check = () => {
-      if (document.visibilityState !== 'visible' || !recent.current.length) return;
-      engine.syncExternalLikes(recent.current).then((ids) => {
+      if (document.visibilityState !== 'visible' || !recent.current.length || Date.now() - last < 120_000) return;
+      last = Date.now();
+      engine.syncExternalLikes(recent.current.slice(0, 10)).then((ids) => {
         if (!ids.length) return;
         onChange();
         const info = engine.info.get(ids[0]);
         setHearted(info?.title ? `„${info.title}“` : 'Ein Titel');
       }).catch(() => undefined);
     };
-    const t = setInterval(check, 90_000);
     document.addEventListener('visibilitychange', check);
-    return () => { clearInterval(t); document.removeEventListener('visibilitychange', check); };
+    return () => document.removeEventListener('visibilitychange', check);
   }, [engine, onChange]);
 
   const rate = (yes: boolean) => {
@@ -502,6 +527,36 @@ function Favorites({ engine, onChange, version }: { engine: Engine; onChange: ()
         })}
       </ul>
       {items.length > limit && <button className="ghost wide" onClick={() => setLimit(limit + 200)}>Mehr anzeigen ({items.length - limit} weitere)</button>}
+    </section>
+  );
+}
+
+function SystemLog() {
+  const [, setV] = useState(0);
+  const [copied, setCopied] = useState(false);
+  const list = logEntries().slice(0, 150);
+  const download = () => {
+    const blob = new Blob([logText()], { type: 'text/plain;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `rhythmus-protokoll-${new Date().toISOString().slice(0, 10)}.txt`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  };
+  return (
+    <section className="diag">
+      <h2 className="diag-title">System-Protokoll <span className="muted small">({logEntries().length} Einträge, neueste oben)</span></h2>
+      <div className="diag-actions">
+        <button className="small ghost" onClick={() => { void navigator.clipboard?.writeText(logText()).then(() => setCopied(true)); }}>{copied ? 'Kopiert ✓' : 'Kopieren'}</button>
+        <button className="small ghost" onClick={download}>Als Datei speichern</button>
+        <button className="small ghost" onClick={() => { if (window.confirm('Protokoll leeren?')) { clearLog(); setV((x) => x + 1); } }}>Leeren</button>
+      </div>
+      {location.hostname === '127.0.0.1' && <p className="muted small">Windows-Version: wird zusätzlich in %APPDATA%\Rhythmus\protokoll.txt gespeichert.</p>}
+      <ul>
+        {list.map((e, i) => (
+          <li key={i} className={e.level}>{formatEntry(e)}</li>
+        ))}
+      </ul>
     </section>
   );
 }

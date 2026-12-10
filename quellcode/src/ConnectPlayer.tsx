@@ -33,6 +33,9 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
   const [searching, setSearching] = useState(true);
   const [state, setState] = useState<PlayerState | null>(null);
   const [msg, setMsg] = useState('');
+  const [info, setInfo] = useState(''); // kurze Hinweise (z. B. "Verbindung war weg – weiter bei 2:31")
+  const expectPlaying = useRef(false);  // sollte gerade Musik laufen? (false nach eigener Pause)
+  const recoverTries = useRef(0);
   const [dragging, setDragging] = useState<number | null>(null);
   const [, setTick] = useState(0);
   const deviceRef = useRef<Device | null>(null);
@@ -72,12 +75,15 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
       setMsg('');
     } catch (e) {
       setMsg(cn.explain(e));
+      // Gerätesuche später nochmal (z. B. wenn Spotify kurz gebremst hat)
+      setTimeout(() => { if (!deviceRef.current) void refreshRef.current(); }, Math.max(5000, sp.rateLimited() + 1000));
     } finally { setSearching(false); }
   }, []);
+  const refreshRef = useRef(refreshDevices);
+  refreshRef.current = refreshDevices;
 
-  const poll = useCallback(async () => {
-    let st: PlayerState | null;
-    try { st = await cn.getState(); } catch { return; }
+  /** Zustand verarbeiten – aus einer Abfrage (Handy/andere Geräte) oder direkt vom Browser-Player (PC). */
+  const handle = useCallback((st: PlayerState | null, fromBrowser: boolean) => {
     const want = trackRef.current;
     const now = Date.now();
     const sinceStart = now - startedAt.current;
@@ -95,9 +101,11 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
     const mine = !!st?.trackId && (st.trackId === want || st.trackId === alias.current.get(want));
 
     const prev = prevPoll.current;
+    if (fromBrowser && st) moving.current = st.isPlaying;
     // Titel zu Ende? (steht am Ende still, steht wieder bei 0 oder Spotify spielt danach etwas Fremdes)
     const prevMine = !!prev?.trackId && (prev.trackId === want || prev.trackId === alias.current.get(want));
-    const nearEnd = (p: PlayerState | null) => !!p && p.durationMs > 0 && p.positionMs >= p.durationMs - 8000;
+    const posNow = (p: PlayerState) => p.positionMs + (p.isPlaying ? Date.now() - p.at : 0);
+    const nearEnd = (p: PlayerState | null) => !!p && p.durationMs > 0 && posNow(p) >= p.durationMs - 8000;
     const endedNow =
       (mine && !st!.isPlaying && st!.durationMs > 0 && st!.positionMs >= st!.durationMs - 4000)
       || (mine && !st!.isPlaying && prevMine && prev!.isPlaying && nearEnd(prev))
@@ -109,7 +117,7 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
       onEndedRef.current?.();
       return;
     }
-    if (st && prev && st.trackId === prev.trackId && st.isPlaying) {
+    if (fromBrowser) { /* schon gesetzt */ } else if (st && prev && st.trackId === prev.trackId && st.isPlaying) {
       moving.current = st.positionMs > prev.positionMs + 300;
     } else if (st && !st.isPlaying) {
       moving.current = false;
@@ -126,7 +134,7 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
       if (idx > 0 && idx > wantIdx && (!startedAt.current || sinceStart > 3000)) {
         externalTo.current = st.trackId;
         // War der vorige Titel fast zu Ende? Dann lief er aus (unbewertet), sonst wurde mit ⏭ übersprungen
-        const endedNaturally = !!prev && prev.trackId === want && prev.durationMs > 0 && prev.positionMs >= prev.durationMs - 10_000;
+        const endedNaturally = !!prev && prev.trackId === want && prev.durationMs > 0 && prev.positionMs + (prev.isPlaying ? Date.now() - prev.at : 0) >= prev.durationMs - 10_000;
         onExternalRef.current?.(st.trackId, endedNaturally);
         return;
       }
@@ -135,7 +143,7 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
         resent.current = true;
         const list = sentList.current.length ? sentList.current : [want];
         void cn.playTrack(dev!.id, list[0], 0, list.slice(1)).catch(() => undefined);
-        for (const ms of [1500, 3500]) setTimeout(() => void pollRef.current(), ms);
+        setTimeout(() => { if (usesBrowser()) handle(cn.lastBrowserPlayerState(), true); else void pollRef.current(true); }, 3500);
         return;
       }
     }
@@ -147,6 +155,17 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
       if (ok) startedAt.current = 0; // läuft – Prüfung beenden
     }
   }, []);
+
+  /** Bei Spotify nachfragen. Am PC mit Browser-Player meist unnötig (der meldet sich selbst). */
+  const poll = useCallback(async (important = false) => {
+    let st: PlayerState | null;
+    try { st = await cn.getState(important); } catch { return; }
+    handle(st, false);
+  }, [handle]);
+  // Browser-Player-Ereignisse direkt verarbeiten (keine Spotify-Anfrage nötig)
+  useEffect(() => cn.onBrowserState((st) => {
+    if (deviceRef.current?.isBrowser) handle(st, true);
+  }), [handle]);
   const pollRef = useRef(poll);
   pollRef.current = poll;
 
@@ -158,38 +177,54 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
       .catch(() => undefined);
   }, [refreshDevices]);
 
-  // Status sparsam abfragen (Spotify bremst sonst mit "429 Too many requests"):
-  // läuft ein Titel ruhig → ca. alle 12 s und gezielt kurz vor dem Ende; pausiert → 20 s; im Hintergrund → 30 s
+  // Status so selten wie möglich abfragen (Spotify sperrt sonst mit "429 Too many requests"):
+  // - PC mit Browser-Player: der meldet sich selbst → keine Abfragen, nur alle 5 Minuten eine Kontrolle
+  // - Handy/andere Geräte: läuft ein Titel → alle 30 s und gezielt zum Titelende; Pause → alle 2 Minuten
   const stateRef = useRef<PlayerState | null>(null);
   stateRef.current = state;
+  const usesBrowser = () => !!deviceRef.current?.isBrowser && deviceRef.current.id === cn.browserDevice();
   useEffect(() => {
     let timer = 0;
     let stopped = false;
+    let lastApiPoll = Date.now();
     const nextDelay = () => {
       const rl = sp.rateLimited();
       if (rl) return rl + 1000;
-      if (document.visibilityState !== 'visible') return 30_000;
       const st = stateRef.current;
-      if (startedAt.current) return 3000; // Start wird noch geprüft
-      if (st?.isPlaying && moving.current && st.durationMs > 0) {
+      const browser = usesBrowser();
+      if (startedAt.current) return 4000; // Start wird noch geprüft
+      if (st?.isPlaying && st.durationMs > 0) {
         const left = st.durationMs - (st.positionMs + (Date.now() - st.at));
-        if (left < 15_000) return Math.max(2000, left + 1500); // genau zum Titelende nachsehen
-        return Math.min(12_000, left - 10_000);
+        if (left < 15_000) return Math.max(2000, left + 2000); // genau zum Titelende nachsehen
+        if (browser) return left - 10_000;
+        return Math.min(document.visibilityState === 'visible' ? 30_000 : 60_000, left - 10_000);
       }
-      return st?.isPlaying ? 6000 : 20_000;
+      if (st?.isPlaying) return 15_000;
+      return browser ? 300_000 : 120_000;
     };
     const loop = async () => {
       if (stopped) return;
-      await poll();
+      if (usesBrowser() && Date.now() - lastApiPoll < 300_000) {
+        handle(cn.lastBrowserPlayerState(), true); // lokal prüfen, ohne Spotify zu fragen
+      } else {
+        lastApiPoll = Date.now();
+        await poll();
+      }
       if (!stopped) timer = window.setTimeout(() => void loop(), nextDelay());
     };
-    timer = window.setTimeout(() => void loop(), 4000);
+    timer = window.setTimeout(() => void loop(), 5000);
     const t = setInterval(() => setTick((x) => x + 1), 500);
-    // Zurück in der App (z. B. nach ⏭ im Sperrbildschirm): sofort nachsehen, was läuft
-    const onVisible = () => { if (document.visibilityState === 'visible' && !sp.rateLimited()) void poll(); };
+    // Zurück in der App (z. B. nach ⏭ im Sperrbildschirm): nachsehen, was läuft – höchstens alle 15 s
+    let lastVisible = 0;
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible' || sp.rateLimited() || Date.now() - lastVisible < 15_000) return;
+      lastVisible = Date.now();
+      if (usesBrowser()) handle(cn.lastBrowserPlayerState(), true);
+      else void poll();
+    };
     document.addEventListener('visibilitychange', onVisible);
     return () => { stopped = true; clearTimeout(timer); clearInterval(t); document.removeEventListener('visibilitychange', onVisible); };
-  }, [poll]);
+  }, [poll, handle]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const cmdSeq = useRef(0);
   const run = async (fn: () => Promise<void>, optimistic?: Partial<PlayerState>, retry = true, mustSucceed = false) => {
@@ -198,7 +233,11 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
     const seq = ++cmdSeq.current;
     setMsg('');
     if (optimistic) setState((s) => ({ positionMs: 0, durationMs: durationMs ?? 0, isPlaying: true, ...s, ...optimistic, at: Date.now() }));
-    const pollSoon = () => { for (const ms of [1500, 4000, 7000]) setTimeout(() => void poll(), ms); };
+    // Nach einem Befehl kurz prüfen, ob er gewirkt hat (Browser-Player: lokal, sonst 2 Abfragen)
+    const pollSoon = () => {
+      if (usesBrowser()) { for (const ms of [2000, 7000]) setTimeout(() => handle(cn.lastBrowserPlayerState(), true), ms); }
+      else for (const ms of [2500, 7000]) setTimeout(() => void poll(true), ms); // prüfen, ob der Befehl wirkte
+    };
     try {
       await fn();
       // Nach einem Befehl öfter nachsehen, damit ein hängender Start schnell auffällt
@@ -232,6 +271,7 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
     moving.current = false;
     prevPoll.current = null;
     setStalled(false);
+    expectPlaying.current = true;
     const next = getUpcoming?.() ?? [];
     sentList.current = [trackId, ...next.filter((id) => id !== trackId)].slice(0, 30);
     sentList.current.forEach((id) => known.current.add(id));
@@ -245,6 +285,7 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
     if (handledTrack.current === trackId || !device) return;
     handledTrack.current = trackId;
     setDragging(null);
+    recoverTries.current = 0;
     if (externalTo.current === trackId) {
       // Spotify spielt diesen Titel schon (⏭ / Titelende) – nicht neu starten
       externalTo.current = '';
@@ -277,17 +318,95 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
     const d = deviceRef.current;
     if (!d) return;
     if (!isThis) { start(0); return; }
-    // Vor Pause/Weiter den echten Zustand prüfen, damit kein unpassender Befehl rausgeht
+    // Vor Pause/Weiter den echten Zustand prüfen (Browser-Player: direkt, ohne Spotify-Anfrage)
     let fresh: PlayerState | null = null;
-    try { fresh = await cn.getState(); } catch { /* dann mit bekanntem Stand */ }
+    if (usesBrowser()) fresh = await cn.browserCurrentState();
+    else { try { fresh = await cn.getState(true); } catch { /* dann mit bekanntem Stand */ } }
     const nowPlaying = fresh ? fresh.isPlaying && fresh.deviceId === d.id : playing;
     const pos = fresh ? fresh.positionMs : livePos;
     if (fresh && !(fresh.trackId === trackId || fresh.trackId === alias.current.get(trackId))) { start(0); return; }
-    if (nowPlaying) void run(() => cn.pause(d.id), { isPlaying: false, positionMs: pos });
-    else void run(() => cn.resume(d.id), { isPlaying: true, positionMs: pos });
+    if (nowPlaying) {
+      expectPlaying.current = false; // eigene Pause → Wächter nicht eingreifen lassen
+      void run(() => cn.pause(d.id), { isPlaying: false, positionMs: pos });
+    } else {
+      expectPlaying.current = true;
+      if (usesBrowser() && !fresh) start(pos); // Browser-Player hat den Titel verloren → neu starten
+      else void run(() => cn.resume(d.id), { isPlaying: true, positionMs: pos });
+    }
   };
+
+  // ---------- Wächter: stoppt die Musik unerwartet, wird sie fortgesetzt ----------
+  const lastGood = useRef<PlayerState | null>(null);
+  const recover = useCallback(async (why: string) => {
+    const d = deviceRef.current;
+    const want = trackRef.current;
+    if (!d || !expectPlaying.current) return;
+    if (recoverTries.current >= 3) {
+      cn.diag(`Fortsetzen aufgegeben (${why})`);
+      setInfo('Der Browser-Player hakt gerade. Tipp auf ▶ oder wähle oben das Spotify-Programm als Gerät.');
+      expectPlaying.current = false;
+      return;
+    }
+    recoverTries.current++;
+    // Eine Abfrage: spielt Spotify vielleicht absichtlich woanders (z. B. am Handy gestartet)?
+    let st: PlayerState | null = null;
+    try { st = await cn.getState(true); } catch { /* weiter mit Fortsetzen */ }
+    if (st?.isPlaying && st.deviceId && st.deviceId !== d.id) {
+      cn.diag(`Spotify spielt jetzt auf anderem Gerät – App folgt (${why})`);
+      expectPlaying.current = false;
+      try {
+        const list = await cn.getDevices();
+        setDevices(list);
+        const other = list.find((x) => x.id === st!.deviceId);
+        if (other) { setDevice(other); setInfo(`Spotify spielt jetzt auf „${other.name}“ – die App steuert dort weiter.`); }
+      } catch { /* egal */ }
+      return;
+    }
+    if (!cn.isBrowserReady()) { cn.reconnectBrowser(why); return; } // Fortsetzen passiert, sobald er wieder bereit ist
+    const g = lastGood.current;
+    const pos = g && (g.trackId === want || g.trackId === alias.current.get(want))
+      ? Math.min(g.positionMs + (g.isPlaying ? Date.now() - g.at : 0), (g.durationMs || Infinity) - 3000)
+      : (st?.trackId === want ? st.positionMs : 0);
+    cn.diag(`Wiedergabe gestoppt (${why}) – fortgesetzt bei ${formatTime(pos)}`);
+    setInfo(`↻ Wiedergabe war unterbrochen – weiter bei ${formatTime(pos)}.`);
+    setTimeout(() => setInfo(''), 8000);
+    start(Math.max(0, pos));
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const recoverRef = useRef(recover);
+  recoverRef.current = recover;
+
+  // Alle 8 s den Browser-Player direkt fragen (kostet keine Spotify-Anfrage)
+  useEffect(() => {
+    let misses = 0;
+    const t = setInterval(async () => {
+      if (!usesBrowser() || !expectPlaying.current || startedAt.current || sp.rateLimited()) { misses = 0; return; }
+      const want = trackRef.current;
+      const st = await cn.browserCurrentState();
+      const inList = !!st?.trackId && (st.trackId === want || st.trackId === alias.current.get(want) || sentList.current.includes(st.trackId));
+      if (st && st.isPlaying && inList) { misses = 0; lastGood.current = st; return; }
+      // Titel regulär zu Ende? Das erledigt die normale Titelende-Erkennung
+      const g = lastGood.current;
+      if (g && g.durationMs > 0 && g.positionMs + (Date.now() - g.at) >= g.durationMs - 4000) { misses = 0; return; }
+      misses++;
+      if (misses >= 2) { misses = 0; void recoverRef.current(st ? 'Browser-Player pausiert' : 'Browser-Player ohne Titel'); }
+    }, 8000);
+    // Browser-Player wieder verbunden → weiterspielen, falls er sollte
+    const off = cn.onBrowserDevice((ready, id) => {
+      if (!ready) { setInfo('Verbindung zum Browser-Player weg – verbinde neu …'); return; }
+      setInfo('');
+      if (!expectPlaying.current) return;
+      void cn.getDevices().then((list) => {
+        setDevices(list);
+        const b = list.find((x) => x.id === id);
+        if (b && deviceRef.current?.isBrowser) { setDevice(b); deviceRef.current = b; void recoverRef.current('nach Neuverbindung'); }
+      }).catch(() => undefined);
+    });
+    return () => { clearInterval(t); off(); };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
   const changeDevice = (id: string) => {
     const d = devices.find((x) => x.id === id) ?? null;
+    cn.diag(`Gerät gewählt: ${d?.name ?? 'keins'}`);
     setDevice(d);
     if (d) cn.saveDeviceId(d.id);
     if (d && playing) start(livePos, d); // Wiedergabe mitnehmen
@@ -378,6 +497,8 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
           </div>
         ) : msg ? (
           <div className="notice"><span className="error">{msg}</span></div>
+        ) : info ? (
+          <div className="notice"><span className="muted">{info}</span></div>
         ) : device && playing && !advancing ? (
           <div className="notice"><span className="muted">Startet auf „{device.name}“ …</span></div>
         ) : null}
