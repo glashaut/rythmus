@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	version = "0.16.1"
+	version = "0.17"
 	addr    = "127.0.0.1:5173"
 	appURL  = "http://127.0.0.1:5173/"
 	// Ohne Lebenszeichen der App beendet sich der Starter nach dieser Zeit
@@ -89,6 +89,7 @@ func run() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/ping", handlePing)
 	mux.HandleFunc("/api/store", handleStore)
+	mux.HandleFunc("/api/log", handleLog)
 	mux.HandleFunc("/api/quit", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "nur POST", http.StatusMethodNotAllowed)
@@ -104,6 +105,7 @@ func run() error {
 		files.ServeHTTP(w, r)
 	}))
 
+	_ = appendLog([]byte(time.Now().Format("2006-01-02 15:04:05") + "  INFO     Starter     Rhythmus.exe " + version + " gestartet\n"))
 	go watchdog()
 	go func() {
 		time.Sleep(300 * time.Millisecond)
@@ -142,6 +144,48 @@ func handlePing(w http.ResponseWriter, r *http.Request) {
 }
 
 func storePath() string { return filepath.Join(dataDirectory(), "daten.json") }
+
+const maxLogSize = 1 << 20 // 1 MB, danach wird die alte Datei zu protokoll-alt.txt
+
+var logMu sync.Mutex
+
+// System-Protokoll der App fortlaufend in %APPDATA%\Rhythmus\protokoll.txt schreiben.
+func handleLog(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "nur POST", http.StatusMethodNotAllowed)
+		return
+	}
+	b, err := io.ReadAll(io.LimitReader(r.Body, 256<<10))
+	if err != nil {
+		http.Error(w, "lesen fehlgeschlagen", http.StatusBadRequest)
+		return
+	}
+	if err := appendLog(b); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func appendLog(b []byte) error {
+	logMu.Lock()
+	defer logMu.Unlock()
+	dir := dataDirectory()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, "protokoll.txt")
+	if st, err := os.Stat(path); err == nil && st.Size() > maxLogSize {
+		_ = os.Rename(path, filepath.Join(dir, "protokoll-alt.txt"))
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(b)
+	return err
+}
 
 func handleStore(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {

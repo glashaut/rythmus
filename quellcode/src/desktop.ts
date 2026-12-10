@@ -2,6 +2,8 @@
 // auf dem PC (%APPDATA%\Rhythmus\daten.json), damit sie auch nach dem Leeren des Browsers erhalten bleiben.
 // Im Browser bzw. auf GitHub Pages gibt es /api/store nicht – dann passiert hier nichts.
 
+import { enableFileLog } from './log';
+
 const PREFIX = 'rz.';
 let lastSaved = '';
 
@@ -10,7 +12,7 @@ function snapshot(): string {
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k && k.startsWith(PREFIX)) {
+      if (k && k.startsWith(PREFIX) && k !== 'rz.log') {
         const v = localStorage.getItem(k);
         if (v !== null) data[k] = v;
       }
@@ -46,6 +48,7 @@ export async function initDesktopStorage(): Promise<boolean> {
     }
   } catch { /* egal */ }
 
+  enableFileLog(); // Protokoll zusätzlich in %APPDATA%\Rhythmus\protokoll.txt
   const ping = () => { void fetch('./api/ping', { method: 'POST' }).catch(() => undefined); };
   ping();
   setInterval(() => { ping(); void save(); }, 15_000);

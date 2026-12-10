@@ -1,5 +1,5 @@
 ==================================================================
-  RHYTHMUS-APP  –  Komplette Anleitung (Version 0.16.1)
+  RHYTHMUS-APP  –  Komplette Anleitung (Version 0.17)
 ==================================================================
 
 Die App schlägt dir Titel aus dem ganzen Spotify-Katalog vor –
@@ -311,6 +311,14 @@ Reiter "Suchen"
   - Titel oder Interpret suchen, mit "+ Favorit" als
     Lieblingssong speichern.
 
+Knopf "Protokoll" (oben rechts, neben "Abmelden")
+  - Zeigt das System-Protokoll: Start, Wiedergabe, Verbindungs-
+    abbrüche, Neuverbindungen, Bewertungen und Spotify-Bremsen,
+    die neuesten Einträge oben. Warnungen gelb, Fehler rot.
+  - "Kopieren" oder "Als Datei speichern", um es weiterzugeben.
+    "← Zurück" führt zur App, die Musik läuft weiter.
+  - Windows-Programm: zusätzlich in %APPDATA%\Rhythmus\protokoll.txt
+
 
 ------------------------------------------------------------------
 7. AUF EINE NEUE VERSION AKTUALISIEREN
@@ -337,6 +345,16 @@ Neue Funktionen brauchen manchmal zusätzliche Spotify-Rechte.
 ------------------------------------------------------------------
 8. WENN ETWAS NICHT KLAPPT
 ------------------------------------------------------------------
+Problem: Musik hört am PC plötzlich auf
+  -> Ab 0.17 prüft die App alle paar Sekunden, ob der Browser-Player
+     noch spielt, verbindet ihn bei Bedarf neu und setzt an der
+     gleichen Stelle fort. Was passiert ist, steht im Protokoll.
+
+Problem: "Spotify bremst gerade" / App startet nicht
+  -> Nicht mehrfach neu starten. Die App wartet die Sperrzeit selbst
+     ab (Countdown oben). Ab 0.17 braucht sie am PC praktisch keine
+     laufenden Anfragen mehr, am Handy etwa 2 pro Minute.
+
 Problem: Windows blockiert Rhythmus.exe ("Windows hat den PC geschützt")
   -> "Weitere Informationen" -> "Trotzdem ausführen". Das passiert,
      weil das Programm keine kostenpflichtige Firmen-Signatur hat.

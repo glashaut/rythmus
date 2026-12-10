@@ -2,6 +2,7 @@
 // Ersatz für Spotifys abgeschaltete Endpunkte /audio-features und /recommendations.
 import type { Features } from './rhythm';
 import { fetchWithTimeout } from './spotify';
+import { log } from './log';
 
 const BASE = 'https://api.reccobeats.com/v1';
 const K_CACHE = 'rz.features';
@@ -24,6 +25,7 @@ async function get<T>(path: string, attempt = 0): Promise<T> {
     res = await fetchWithTimeout(BASE + path, { headers: { Accept: 'application/json' } }, 12_000);
   } catch (e) {
     if (attempt < 2) { await sleep(1500 * (attempt + 1)); return get<T>(path, attempt + 1); }
+    log('error', 'Rhythmus', `Rhythmus-Dienst nicht erreichbar (${(e as Error).message})`);
     throw new Error(`Rhythmus-Dienst nicht erreichbar (${(e as Error).message})`);
   }
   if (res.status >= 500 && attempt < 2) { await sleep(1500 * (attempt + 1)); return get<T>(path, attempt + 1); }
@@ -33,7 +35,7 @@ async function get<T>(path: string, attempt = 0): Promise<T> {
     return get<T>(path, attempt + 1);
   }
   if (res.status === 404) return { content: [] } as T;
-  if (!res.ok) throw new Error(`Rhythmus-Dienst ${res.status}`);
+  if (!res.ok) { log('error', 'Rhythmus', `Rhythmus-Dienst antwortet mit ${res.status}`); throw new Error(`Rhythmus-Dienst ${res.status}`); }
   return (await res.json()) as T;
 }
 
