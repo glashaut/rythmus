@@ -197,9 +197,16 @@ export class Engine {
     this.setProgress('Verbinde mit Spotify', 0, 0);
     let pl = loadJson<PlaylistIds | null>(K_PLAYLISTS, null);
     if (pl && !pl.art) pl = null; // ältere Version: Künstler-Playlist noch suchen/anlegen
+    sp.setTrackResolver((uri) => {
+      const i = this.info.get(uri.split(':')[2]);
+      return i ? { id: i.id, uri: i.uri, name: i.title, duration_ms: i.durationMs, artists: (i.artistList ?? i.artists.split(", ")).map((name) => ({ name })),
+        album: { name: '', images: i.image ? [{ url: i.image }] : [] } } : undefined;
+    });
+    // Abgelehnt/Später aus dem Gerätespeicher → sofort bereit; der Abgleich mit Spotify läuft danach im Hintergrund
+    const cachedList = (id: string) => (haveCache ? sp.cachedPlaylistEntries(id) : null);
     const loadLists = async (ids: PlaylistIds) => Promise.all([
-      sp.getPlaylistEntries(ids.rej),
-      sp.getPlaylistEntries(ids.post),
+      cachedList(ids.rej) ?? sp.getPlaylistEntries(ids.rej),
+      cachedList(ids.post) ?? sp.getPlaylistEntries(ids.post),
       haveCache ? Promise.resolve(null) : sp.getSavedTracksPage(0),
     ]);
     let lists: Awaited<ReturnType<typeof loadLists>>;
@@ -265,7 +272,8 @@ export class Engine {
       } catch { /* nächster Start versucht es erneut */ }
     }
 
-    try { await this.enqueue(async () => { if (await this.syncArtists()) this.rescore(); }); } catch { /* beim nächsten Abgleich */ }
+    // Abgelehnt/Später/Künstler mit Spotify abgleichen (lädt nur, was sich geändert hat)
+    try { await this.syncNow(true); } catch { /* beim nächsten Abgleich */ }
     this.lastSync = Date.now();
     this.onProgress();
 

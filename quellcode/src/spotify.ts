@@ -306,12 +306,68 @@ export async function getTrack(id: string): Promise<SpotifyTrack> {
   return api(`/tracks/${id}`);
 }
 
-interface PlaylistSummary { id: string; name: string; owner?: { id: string } }
+interface PlaylistSummary { id: string; name: string; owner?: { id: string }; snapshot_id?: string; items?: { total?: number }; tracks?: { total?: number } }
 
-/** Alle Titel einer eigenen Playlist samt Hinzufügedatum (neuer Endpunkt /items). */
-export async function getPlaylistEntries(playlistId: string, low = false): Promise<PlaylistEntry[]> {
+// ---------- Playlists mit Zwischenspeicher ----------
+// Große Playlists (z. B. 1000+ abgelehnte Titel) nicht bei jedem Start/Abgleich komplett laden:
+// Spotify nennt für jede Playlist eine "snapshot_id", die sich nur bei Änderungen ändert.
+// Gleich → gespeicherte Liste nutzen (0 Anfragen). Nur hinten etwas dazu → nur das Neue laden.
+type CachedEntry = [id: string, name: string, artists: string, image: string, durationMs: number, addedAt: number];
+interface PlCache { snap: string; items: CachedEntry[]; savedAt: number }
+const plKey = (id: string) => `rz.plc.${id}`;
+const RELOAD_EVERY = 24 * 3600_000; // spätestens einmal am Tag komplett neu laden (Sicherheitsnetz)
+
+function toCached(e: PlaylistEntry): CachedEntry {
+  const t = e.track;
+  const imgs = (t.album?.images ?? []).slice().sort((a, b) => (a.width ?? 0) - (b.width ?? 0));
+  const img = (imgs.find((i) => (i.width ?? 300) >= 200) ?? imgs[0])?.url ?? '';
+  return [t.id, t.name, t.artists.map((a) => a.name).join(', '), img, t.duration_ms ?? 0, e.addedAt];
+}
+function fromCached(c: CachedEntry): PlaylistEntry {
+  const [id, name, artists, image, durationMs, addedAt] = c;
+  return {
+    track: { id, name, uri: `spotify:track:${id}`, duration_ms: durationMs || undefined,
+      artists: artists ? artists.split(', ').map((n) => ({ name: n })) : [],
+      album: { name: '', images: image ? [{ url: image } as SpotifyImage] : [] } },
+    addedAt,
+  };
+}
+function readPl(id: string): PlCache | null { return load<PlCache>(plKey(id)); }
+function writePl(id: string, snap: string, entries: PlaylistEntry[] | CachedEntry[], savedAt = Date.now()): void {
+  const items = (entries as (PlaylistEntry | CachedEntry)[]).map((e) => (Array.isArray(e) ? e : toCached(e)));
+  save(plKey(id), { snap, items, savedAt } satisfies PlCache);
+}
+
+/** Gespeicherte Einträge einer Playlist sofort (ohne Anfrage), oder null. */
+export function cachedPlaylistEntries(playlistId: string): PlaylistEntry[] | null {
+  const c = readPl(playlistId);
+  return c ? c.items.map(fromCached) : null;
+}
+
+/** Stand (snapshot_id, Anzahl) der eigenen Playlists – eine Anfrage, kurz zwischengespeichert. */
+let snapsMemo: { at: number; data: Record<string, { snap: string; total?: number }> } | null = null;
+let snapsInflight: Promise<Record<string, { snap: string; total?: number }>> | null = null;
+async function playlistSnapshots(wanted: string[], low: boolean): Promise<Record<string, { snap: string; total?: number }>> {
+  if (snapsMemo && Date.now() - snapsMemo.at < 20_000 && wanted.every((id) => snapsMemo!.data[id])) return snapsMemo.data;
+  if (snapsInflight) { const d = await snapsInflight.catch(() => null); if (d && wanted.every((id) => d[id])) return d; }
+  snapsInflight = fetchSnapshots(wanted, low);
+  try { return await snapsInflight; } finally { snapsInflight = null; }
+}
+async function fetchSnapshots(wanted: string[], low: boolean): Promise<Record<string, { snap: string; total?: number }>> {
+  const data: Record<string, { snap: string; total?: number }> = {};
+  let next: string | null = '/me/playlists?limit=50';
+  while (next && !wanted.every((id) => data[id])) {
+    const page: { items: (PlaylistSummary | null)[]; next: string | null } = await api(next, {}, 0, low ? LOW : {});
+    for (const p of page.items) if (p?.id && p.snapshot_id) data[p.id] = { snap: p.snapshot_id, total: p.items?.total ?? p.tracks?.total };
+    next = page.next;
+  }
+  snapsMemo = { at: Date.now(), data };
+  return data;
+}
+
+async function loadPlaylistPages(playlistId: string, offset: number, low: boolean): Promise<PlaylistEntry[]> {
   const out: PlaylistEntry[] = [];
-  let next: string | null = `/playlists/${playlistId}/items?limit=50`;
+  let next: string | null = `/playlists/${playlistId}/items?limit=50&offset=${offset}`;
   while (next) {
     const page: { items: { added_at?: string; item?: SpotifyTrack | null; track?: SpotifyTrack | null }[]; next: string | null } =
       await api(next, {}, 0, low ? LOW : {});
@@ -326,17 +382,65 @@ export async function getPlaylistEntries(playlistId: string, low = false): Promi
   return out;
 }
 
+/**
+ * Alle Titel einer eigenen Playlist samt Hinzufügedatum (neuer Endpunkt /items).
+ * Nutzt den Zwischenspeicher, wenn sich die Playlist seit dem letzten Mal nicht geändert hat.
+ */
+export async function getPlaylistEntries(playlistId: string, low = false): Promise<PlaylistEntry[]> {
+  const cache = readPl(playlistId);
+  let remote: { snap: string; total?: number } | undefined;
+  try { remote = (await playlistSnapshots([playlistId], low))[playlistId]; } catch (e) {
+    if (cache) return cache.items.map(fromCached); // Stand unbekannt → gespeicherte Liste
+    throw e;
+  }
+  const fresh = cache && Date.now() - cache.savedAt < RELOAD_EVERY;
+  // Unverändert (gleicher Stand und gleiche Anzahl – letzteres erkennt Änderungen anderer Geräte,
+  // die vor unserer eigenen Änderung passiert sind) → gespeicherte Liste, keine weitere Anfrage
+  if (cache && remote && fresh && cache.snap === remote.snap && (remote.total === undefined || remote.total === cache.items.length)) {
+    return cache.items.map(fromCached);
+  }
+  // Nur hinten etwas dazugekommen? Ab dem letzten bekannten Titel nachladen
+  if (cache && remote && fresh && remote.total !== undefined && cache.items.length && remote.total > cache.items.length) {
+    const tail = await loadPlaylistPages(playlistId, cache.items.length - 1, low);
+    if (tail.length && tail[0].track.id === cache.items[cache.items.length - 1][0]) {
+      const items = [...cache.items, ...tail.slice(1).map(toCached)];
+      writePl(playlistId, remote.snap, items, cache.savedAt);
+      return items.map(fromCached);
+    }
+  }
+  const all = await loadPlaylistPages(playlistId, 0, low);
+  writePl(playlistId, remote?.snap ?? '', all);
+  return all;
+}
+
+/** Eigene Änderung im Zwischenspeicher nachziehen (spart das Neuladen der ganzen Playlist). */
+function patchCache(playlistId: string, snap: string | undefined, fn: (items: CachedEntry[]) => CachedEntry[]): void {
+  const c = readPl(playlistId);
+  if (!c) return;
+  // Nur wenn unser Stand aktuell war; sonst beim nächsten Abgleich normal neu laden
+  writePl(playlistId, snap ?? '', fn(c.items), c.savedAt);
+  snapsMemo = null;
+}
+let trackResolver: (uri: string) => SpotifyTrack | undefined = () => undefined;
+/** Liefert Titeldaten zu einer URI (für den Zwischenspeicher beim Hinzufügen). */
+export function setTrackResolver(fn: (uri: string) => SpotifyTrack | undefined): void { trackResolver = fn; }
+
 export async function addToPlaylist(playlistId: string, uris: string[]): Promise<void> {
   if (!uris.length) return;
-  await api(`/playlists/${playlistId}/items`, { method: 'POST', body: JSON.stringify({ uris }) });
+  const r = await api<{ snapshot_id?: string } | null>(`/playlists/${playlistId}/items`, { method: 'POST', body: JSON.stringify({ uris }) });
+  const now = Date.now();
+  const add = uris.map((u) => trackResolver(u) ?? { id: u.split(':')[2], name: '', uri: u, artists: [] });
+  patchCache(playlistId, r?.snapshot_id, (items) => [...items, ...add.map((t) => toCached({ track: t, addedAt: now }))]);
 }
 
 export async function removeFromPlaylist(playlistId: string, uris: string[]): Promise<void> {
   if (!uris.length) return;
-  await api(`/playlists/${playlistId}/items`, {
+  const r = await api<{ snapshot_id?: string } | null>(`/playlists/${playlistId}/items`, {
     method: 'DELETE',
     body: JSON.stringify({ items: uris.map((uri) => ({ uri })) }),
   });
+  const ids = new Set(uris.map((u) => u.split(':')[2]));
+  patchCache(playlistId, r?.snapshot_id, (items) => items.filter((c) => !ids.has(c[0])));
 }
 
 // ---------- Lieblingssongs (Bibliothek) ----------
