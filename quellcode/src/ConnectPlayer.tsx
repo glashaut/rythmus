@@ -118,7 +118,10 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
       return;
     }
     if (fromBrowser) { /* schon gesetzt */ } else if (st && prev && st.trackId === prev.trackId && st.isPlaying) {
-      moving.current = st.positionMs > prev.positionMs + 300;
+      // Zwei Abfragen kurz hintereinander zeigen kaum Fortschritt – dann bisherige Einschätzung behalten
+      const dt = st.at - prev.at;
+      if (dt >= 2500) moving.current = st.positionMs > prev.positionMs + 300;
+      else if (st.positionMs > prev.positionMs || st.positionMs > 1500) moving.current = true;
     } else if (st && !st.isPlaying) {
       moving.current = false;
     } else if (st && st.isPlaying && st.positionMs > 1500) {
@@ -157,10 +160,22 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
   }, []);
 
   /** Bei Spotify nachfragen. Am PC mit Browser-Player meist unnötig (der meldet sich selbst). */
+  const inflight = useRef<Promise<void> | null>(null);
+  const lastPollAt = useRef(0);
   const poll = useCallback(async (important = false) => {
-    let st: PlayerState | null;
-    try { st = await cn.getState(important); } catch { return; }
-    handle(st, false);
+    // Doppelte Abfragen vermeiden: läuft schon eine oder kam gerade eine Antwort → keine neue
+    // (nur bei Routine-Abfragen; wichtige Prüfungen nach Befehlen laufen immer)
+    if (!important) {
+      if (inflight.current) return inflight.current;
+      if (Date.now() - lastPollAt.current < 2000) return;
+    } else if (inflight.current) await inflight.current.catch(() => undefined);
+    inflight.current = (async () => {
+      let st: PlayerState | null;
+      try { st = await cn.getState(important); } catch { return; }
+      lastPollAt.current = Date.now();
+      handle(st, false);
+    })();
+    try { await inflight.current; } finally { inflight.current = null; }
   }, [handle]);
   // Browser-Player-Ereignisse direkt verarbeiten (keine Spotify-Anfrage nötig)
   useEffect(() => cn.onBrowserState((st) => {
@@ -179,7 +194,7 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
 
   // Status so selten wie möglich abfragen (Spotify sperrt sonst mit "429 Too many requests"):
   // - PC mit Browser-Player: der meldet sich selbst → keine Abfragen, nur alle 5 Minuten eine Kontrolle
-  // - Handy/andere Geräte: läuft ein Titel → alle 30 s und gezielt zum Titelende; Pause → alle 2 Minuten
+  // - Handy/andere Geräte: läuft ein Titel → alle 15 s (App offen) und gezielt zum Titelende; Pause → alle 2 Minuten
   const stateRef = useRef<PlayerState | null>(null);
   stateRef.current = state;
   const usesBrowser = () => !!deviceRef.current?.isBrowser && deviceRef.current.id === cn.browserDevice();
@@ -197,7 +212,8 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
         const left = st.durationMs - (st.positionMs + (Date.now() - st.at));
         if (left < 15_000) return Math.max(2000, left + 2000); // genau zum Titelende nachsehen
         if (browser) return left - 10_000;
-        return Math.min(document.visibilityState === 'visible' ? 30_000 : 60_000, left - 10_000);
+        // App offen: alle 15 s (⏭ in Spotify fällt schnell auf), im Hintergrund selten
+        return Math.min(document.visibilityState === 'visible' ? 15_000 : 60_000, left - 10_000);
       }
       if (st?.isPlaying) return 15_000;
       return browser ? 300_000 : 120_000;

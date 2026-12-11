@@ -88,6 +88,7 @@ const K_REVISIT_SHOWN = 'rz.revisitShown';
 const K_LIKES_CACHE = 'rz.likesCache';
 const K_PLAYLISTS = 'rz.playlists';
 const K_FULL_SYNC = 'rz.fullSyncAt';
+const K_FULL_RUN = 'rz.fullSyncRun';
 const FULL_SYNC_EVERY = 24 * 3600_000; // komplette Favoritenliste höchstens einmal am Tag abgleichen
 type CachedLike = [id: string, title: string, artists: string, image: string, durationMs: number, at: number];
 interface PlaylistIds { meId: string; rej: string; post: string; art?: string; oldFav?: string | null }
@@ -236,18 +237,11 @@ export class Engine {
     const lastFull = loadJson<number>(K_FULL_SYNC, 0);
     try {
       if (!this.likes.size || started - lastFull > FULL_SYNC_EVERY) {
-        // Komplett: erkennt auch gelöschte Favoriten (höchstens einmal am Tag)
-        const all = await sp.getSavedTracks((d, t) => this.setProgress('Lieblingssongs abgleichen', d, t));
-        const fresh = new Map<string, { info: TrackInfo; at: number }>();
-        this.applyEntries(fresh, all);
-        // Während des Abgleichs neu gespeicherte Titel behalten
-        this.likes.forEach((v, id) => { if (v.at >= started && !fresh.has(id)) fresh.set(id, v); });
-        this.likes = fresh;
-        saveJson(K_FULL_SYNC, started);
+        await this.fullLikesSync();
       } else {
         // Schnell: nur neue Favoriten (neueste zuerst, bis bekannte Titel kommen)
         for (let off = 0; off < 500; off += 50) {
-          const page = await sp.getSavedTracksPage(off, 50, true);
+          const page = await sp.getSavedTracksPage(off, 50, 'bg');
           const fresh = page.entries.filter((e) => !this.likes.has(e.track.id));
           this.applyEntries(this.likes, fresh);
           if (fresh.length < page.entries.length || page.entries.length < 50) break;
@@ -277,6 +271,36 @@ export class Engine {
 
     const likeIds = [...this.likes.entries()].sort((a, b) => b[1].at - a[1].at).map(([id]) => id);
     await this.analyzeInBackground(likeIds.filter((id) => !this.features.has(id)));
+  }
+
+  /**
+   * Kompletter Abgleich der Lieblingssongs (erkennt auch gelöschte), höchstens einmal am Tag.
+   * Gedrosselt im Hintergrund (Seite für Seite, nur in Budget-Lücken) und fortsetzbar:
+   * wird die App vorher geschlossen, macht der nächste Start an derselben Stelle weiter.
+   */
+  private async fullLikesSync(): Promise<void> {
+    type Run = { started: number; offset: number; seen: string[] };
+    let run = loadJson<Run | null>(K_FULL_RUN, null);
+    if (!run || Date.now() - run.started > 3 * 24 * 3600_000) run = { started: Date.now(), offset: 0, seen: [] };
+    const seen = new Set(run.seen);
+    if (run.offset) log('info', 'Abgleich', `Lieblingssongs: Abgleich wird bei ${run.offset} fortgesetzt`);
+    for (;;) {
+      const page = await sp.getSavedTracksPage(run.offset, 50, 'bg');
+      const fresh = page.entries.filter((e) => !this.likes.has(e.track.id));
+      if (fresh.length) { this.applyEntries(this.likes, fresh); this.saveLikesCache(); }
+      page.entries.forEach((e) => seen.add(e.track.id));
+      run.offset += 50;
+      run.seen = [...seen];
+      saveJson(K_FULL_RUN, run);
+      this.setProgress('Lieblingssongs abgleichen', Math.min(run.offset, page.total), page.total);
+      if (page.entries.length < 50 || run.offset >= page.total) break;
+    }
+    // Fertig: was es bei Spotify nicht mehr gibt (und vor dem Abgleich gespeichert war), entfernen
+    let removed = 0;
+    for (const [id, v] of [...this.likes]) if (!seen.has(id) && v.at < run.started) { this.likes.delete(id); removed++; }
+    saveJson(K_FULL_SYNC, Date.now());
+    localStorage.removeItem(K_FULL_RUN);
+    log('info', 'Abgleich', `Lieblingssongs komplett abgeglichen: ${this.likes.size}${removed ? `, ${removed} entfernt` : ''}`);
   }
 
   // ---------- Abgleich zwischen Geräten ----------
