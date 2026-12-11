@@ -1,5 +1,5 @@
 ==================================================================
-  RHYTHMUS-APP  –  Komplette Anleitung (Version 0.17.1)
+  RHYTHMUS-APP  –  Komplette Anleitung (Version 0.17.2)
 ==================================================================
 
 Die App schlägt dir Titel aus dem ganzen Spotify-Katalog vor –
@@ -357,6 +357,9 @@ Problem: "Spotify bremst gerade" / App startet nicht
   -> Ab 0.17.1 läuft der tägliche Abgleich aller Lieblingssongs
      gedrosselt im Hintergrund ("Lieblingssongs abgleichen" oben) und
      macht nach dem Schließen dort weiter, wo er war.
+  -> Ab 0.17.2 merkt sich die App auch Abgelehnt/Später auf dem Gerät
+     und fragt Spotify nur, ob sich etwas geändert hat. Der Start
+     bleibt dadurch schnell, egal wie lang die Listen werden.
 
 Problem: Windows blockiert Rhythmus.exe ("Windows hat den PC geschützt")
   -> "Weitere Informationen" -> "Trotzdem ausführen". Das passiert,
