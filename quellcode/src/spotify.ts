@@ -135,7 +135,7 @@ async function requestToken(body: Record<string, string>): Promise<Token> {
     });
     if (r.status >= 500) throw new Error(`Spotify ${r.status}`);
     return r;
-  });
+  }, 'Anmeldung erneuern');
   if (!res.ok) {
     // Nur abmelden, wenn Spotify die Anmeldung wirklich ablehnt – nicht bei Störungen oder Netzproblemen
     log('error', 'Anmeldung', `Token-Anfrage abgelehnt (${res.status})`);
@@ -188,7 +188,10 @@ export function isTransient(e: unknown): boolean {
 export function friendlyError(e: unknown): string {
   const m = (e as Error)?.message ?? String(e);
   if (/429|Too many requests/i.test(m)) return 'Spotify bremst gerade (zu viele Anfragen). Die App wartet kurz und holt alles automatisch nach.';
-  if (e instanceof TypeError || (e as Error)?.name === 'AbortError' || /Failed to fetch|Load failed|NetworkError|aborted/i.test(m)) {
+  if (/Spotify 5\d\d/.test(m) || (e as Error)?.name === 'AbortError' || /aborted/i.test(m)) {
+    return 'Spotify antwortet gerade nicht (Störung bei Spotify, nicht dein Netz). Die App versucht es automatisch weiter.';
+  }
+  if (e instanceof TypeError || /Failed to fetch|Load failed|NetworkError/i.test(m)) {
     return 'Keine Verbindung – bitte Internet prüfen. Die App versucht es automatisch weiter.';
   }
   if (/Spotify 5\d\d/.test(m)) return 'Spotify antwortet gerade nicht (Störung bei Spotify). Die App versucht es automatisch weiter.';
@@ -196,16 +199,26 @@ export function friendlyError(e: unknown): string {
   return m;
 }
 
+/** Verständliche Ursache fürs Protokoll: Spotify-Server, Zeitüberschreitung oder echtes Netzproblem. */
+function cause(e: unknown): { area: string; text: string } {
+  const m = (e as Error)?.message ?? String(e);
+  const code = /Spotify (5\d\d)/.exec(m)?.[1];
+  if (code) return { area: 'Spotify', text: `Spotify-Server meldet Fehler ${code} (Störung bei Spotify, nicht dein Netz)` };
+  if ((e as Error)?.name === 'AbortError' || /aborted/i.test(m)) return { area: 'Spotify', text: 'Spotify hat 15 s lang nicht geantwortet' };
+  return { area: 'Netz', text: `Keine Verbindung (${m})` };
+}
+
 /** Bis zu 3 Versuche bei vorübergehenden Fehlern (nach 1 s und 3 s). */
-async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
+async function withRetry<T>(fn: () => Promise<T>, what = ''): Promise<T> {
   const waits = [1000, 3000];
   for (let i = 0; ; i++) {
     try { return await fn(); } catch (e) {
+      const c = cause(e);
       if (i >= waits.length || !isTransient(e)) {
-        if (isTransient(e)) log('error', 'Netz', `Keine Antwort nach ${i + 1} Versuchen: ${(e as Error).message}`);
+        if (isTransient(e)) log('error', c.area, `${c.text}${what ? ` – ${what}` : ''}, aufgegeben nach ${i + 1} Versuchen`);
         throw e;
       }
-      log('warn', 'Netz', `Verbindungsproblem (${(e as Error).message}) – neuer Versuch in ${waits[i] / 1000} s`);
+      log('warn', c.area, `${c.text}${what ? ` – ${what}` : ''}, neuer Versuch in ${waits[i] / 1000} s`);
       await sleep(waits[i]);
     }
   }
@@ -258,6 +271,7 @@ export async function api<T>(path: string, init: RequestInit = {}, attempt = 0, 
   }
   await takeBudget(opts);
   const token = await accessToken();
+  const what = `${init.method ?? 'GET'} ${path.replace(API, '').split('?')[0]}`;
   const res = await withRetry(async () => {
     const r = await fetchWithTimeout(path.startsWith('http') ? path : API + path, {
       ...init,
@@ -265,7 +279,7 @@ export async function api<T>(path: string, init: RequestInit = {}, attempt = 0, 
     });
     if (r.status >= 500) throw new Error(`Spotify ${r.status}`);
     return r;
-  });
+  }, what);
   if (res.status === 401 && attempt === 0) {
     await accessToken(true);
     return api<T>(path, init, attempt + 1, opts);
