@@ -36,6 +36,7 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
   const [info, setInfo] = useState(''); // kurze Hinweise (z. B. "Verbindung war weg – weiter bei 2:31")
   const expectPlaying = useRef(false);  // sollte gerade Musik laufen? (false nach eigener Pause)
   const recoverTries = useRef(0);
+  const lastCmdAt = useRef(0);            // Zeitpunkt des letzten Befehls (Start, Vorspulen, Weiter)
   const [dragging, setDragging] = useState<number | null>(null);
   const [, setTick] = useState(0);
   const deviceRef = useRef<Device | null>(null);
@@ -85,6 +86,11 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
   /** Zustand verarbeiten – aus einer Abfrage (Handy/andere Geräte) oder direkt vom Browser-Player (PC). */
   const handle = useCallback((st: PlayerState | null, fromBrowser: boolean) => {
     const want = trackRef.current;
+    // Kurz nach Vorspulen/Start meldet Spotify am Handy oft "pausiert", während es puffert → als spielend behandeln
+    if (st && !fromBrowser && !st.isPlaying && expectPlaying.current && Date.now() - lastCmdAt.current < 8000
+      && (st.trackId === want || st.trackId === alias.current.get(want))) {
+      st = { ...st, isPlaying: true };
+    }
     const now = Date.now();
     const sinceStart = now - startedAt.current;
     const dev = deviceRef.current;
@@ -216,6 +222,9 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
         return Math.min(document.visibilityState === 'visible' ? 15_000 : 60_000, left - 10_000);
       }
       if (st?.isPlaying) return 15_000;
+      // Pause gemeldet, aber nicht von dir (z. B. Spotify puffert kurz nach dem Vorspulen):
+      // bald nachsehen statt 2 Minuten zu warten
+      if (expectPlaying.current && !browser) return Date.now() - lastCmdAt.current < 30_000 ? 3000 : 15_000;
       return browser ? 300_000 : 120_000;
     };
     const loop = async () => {
@@ -247,12 +256,13 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
     const d = deviceRef.current;
     if (!d) return;
     const seq = ++cmdSeq.current;
+    lastCmdAt.current = Date.now();
     setMsg('');
     if (optimistic) setState((s) => ({ positionMs: 0, durationMs: durationMs ?? 0, isPlaying: true, ...s, ...optimistic, at: Date.now() }));
     // Nach einem Befehl kurz prüfen, ob er gewirkt hat (Browser-Player: lokal, sonst 2 Abfragen)
     const pollSoon = () => {
       if (usesBrowser()) { for (const ms of [2000, 7000]) setTimeout(() => handle(cn.lastBrowserPlayerState(), true), ms); }
-      else for (const ms of [2500, 7000]) setTimeout(() => void poll(true), ms); // prüfen, ob der Befehl wirkte
+      else for (const ms of [2500, 7000, 15_000]) setTimeout(() => void poll(true), ms); // prüfen, ob der Befehl wirkte
     };
     try {
       await fn();
@@ -272,6 +282,23 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
           }
         }
         return;
+      }
+      // Gerät nicht gefunden (Spotify-App am Handy war eingeschlafen): Geräte neu holen, einmal wiederholen
+      if (retry && /404/.test((e as Error)?.message ?? '')) {
+        try {
+          const list = await cn.getDevices();
+          setDevices(list);
+          const again = list.find((x) => x.id === d.id) ?? cn.chooseDevice(list);
+          if (again) {
+            if (again.id !== d.id) { setDevice(again); deviceRef.current = again; }
+            cn.diag(`Gerät war nicht erreichbar – neuer Versuch auf ${again.name}`);
+            await new Promise((r) => setTimeout(r, 800));
+            if (seq !== cmdSeq.current) return;
+            await fn();
+            pollSoon();
+            return;
+          }
+        } catch { /* unten melden */ }
       }
       setMsg(cn.explain(e));
       void poll();
@@ -341,6 +368,14 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
     const nowPlaying = fresh ? fresh.isPlaying && fresh.deviceId === d.id : playing;
     const pos = fresh ? fresh.positionMs : livePos;
     if (fresh && !(fresh.trackId === trackId || fresh.trackId === alias.current.get(trackId))) { start(0); return; }
+    // Anzeige war veraltet (z. B. ▶, obwohl Spotify spielt): nur Anzeige richtigstellen, nichts umschalten
+    if (fresh && nowPlaying !== playing) {
+      expectPlaying.current = nowPlaying;
+      moving.current = nowPlaying;
+      prevPoll.current = fresh;
+      setState(fresh);
+      return;
+    }
     if (nowPlaying) {
       expectPlaying.current = false; // eigene Pause → Wächter nicht eingreifen lassen
       void run(() => cn.pause(d.id), { isPlaying: false, positionMs: pos });
@@ -382,7 +417,7 @@ export default function ConnectPlayer({ trackId, autoplay, durationMs, title, ar
     const g = lastGood.current;
     const pos = g && (g.trackId === want || g.trackId === alias.current.get(want))
       ? Math.min(g.positionMs + (g.isPlaying ? Date.now() - g.at : 0), (g.durationMs || Infinity) - 3000)
-      : (st?.trackId === want ? st.positionMs : 0);
+      : (st?.trackId === want ? st!.positionMs : 0);
     cn.diag(`Wiedergabe gestoppt (${why}) – fortgesetzt bei ${formatTime(pos)}`);
     setInfo(`↻ Wiedergabe war unterbrochen – weiter bei ${formatTime(pos)}.`);
     setTimeout(() => setInfo(''), 8000);
