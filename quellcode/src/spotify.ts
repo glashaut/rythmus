@@ -220,9 +220,13 @@ export class RateLimitError extends Error {
 }
 /** Unwichtige Abfragen (Status, Abgleich, Suche im Hintergrund): während der Bremse überspringen statt warten. */
 export const LOW = { low: true } as const;
+/** Hintergrundarbeit (kompletter Favoriten-Abgleich): wartet geduldig und nutzt nur Lücken im Budget,
+ *  damit Abspielen, Status und Bewerten immer sofort Platz haben. */
+export const BG = { bg: true } as const;
+type Prio = { low?: boolean; bg?: boolean };
 
 // ---------- Eigene Drosselung: Spotify soll nie eine Häufung sehen ----------
-const BUDGET = { windowMs: 30_000, max: 30, lowMax: 20 }; // Start braucht kurz mehr, danach bleibt die App weit darunter
+const BUDGET = { windowMs: 30_000, max: 30, lowMax: 20, bgMax: 8 }; // Start braucht kurz mehr, danach bleibt die App weit darunter
 const sent: number[] = [];
 let totalSent = 0;
 function used(): number {
@@ -233,23 +237,26 @@ function used(): number {
 /** Anzahl Spotify-Anfragen seit dem Start (für Tests/Diagnose). */
 export function requestCount(): number { return totalSent; }
 /** Platz im Budget abwarten bzw. (bei Unwichtigem) gleich aufgeben. */
-async function takeBudget(low: boolean): Promise<void> {
+async function takeBudget(p: Prio): Promise<void> {
   for (;;) {
     const n = used();
-    if (n < (low ? BUDGET.lowMax : BUDGET.max)) { sent.push(Date.now()); totalSent++; return; }
-    if (low) throw new RateLimitError();
-    await sleep(sent[0] + BUDGET.windowMs - Date.now() + 50);
+    const limit = p.bg ? BUDGET.bgMax : p.low ? BUDGET.lowMax : BUDGET.max;
+    if (n < limit && !rateLimited()) { sent.push(Date.now()); totalSent++; return; }
+    if (p.low) throw new RateLimitError();
+    // warten, bis die älteste Anfrage aus dem Fenster fällt (Hintergrund: bis genug Luft ist)
+    const idx = p.bg ? Math.max(0, n - BUDGET.bgMax) : 0;
+    await sleep(Math.max(rateLimited() + 250, (sent[idx] ?? Date.now()) + BUDGET.windowMs - Date.now() + 50));
   }
 }
 
 /** Allgemeiner API-Aufruf mit Token-Erneuerung und Warten bei Ratenbegrenzung (429). */
-export async function api<T>(path: string, init: RequestInit = {}, attempt = 0, opts: { low?: boolean } = {}): Promise<T> {
+export async function api<T>(path: string, init: RequestInit = {}, attempt = 0, opts: Prio = {}): Promise<T> {
   // Bremst Spotify gerade? Unwichtiges sofort auslassen, Wichtiges (Speichern, Abspielen) abwarten
   if (rateLimited()) {
     if (opts.low) throw new RateLimitError();
     await sleep(rateLimited() + 250);
   }
-  await takeBudget(!!opts.low);
+  await takeBudget(opts);
   const token = await accessToken();
   const res = await withRetry(async () => {
     const r = await fetchWithTimeout(path.startsWith('http') ? path : API + path, {
@@ -346,8 +353,8 @@ function toEntries(page: SavedPage): PlaylistEntry[] {
 }
 
 /** Eine Seite Lieblingssongs (neueste zuerst). */
-export async function getSavedTracksPage(offset = 0, limit = 50, low = false): Promise<{ entries: PlaylistEntry[]; total: number }> {
-  const page = await api<SavedPage>(`/me/tracks?limit=${limit}&offset=${offset}`, {}, 0, low ? LOW : {});
+export async function getSavedTracksPage(offset = 0, limit = 50, low: boolean | 'bg' = false): Promise<{ entries: PlaylistEntry[]; total: number }> {
+  const page = await api<SavedPage>(`/me/tracks?limit=${limit}&offset=${offset}`, {}, 0, low === 'bg' ? BG : low ? LOW : {});
   return { entries: toEntries(page), total: page.total ?? page.items.length };
 }
 

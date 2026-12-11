@@ -1,5 +1,5 @@
 ==================================================================
-  RHYTHMUS-APP  –  Komplette Anleitung (Version 0.17)
+  RHYTHMUS-APP  –  Komplette Anleitung (Version 0.17.1)
 ==================================================================
 
 Die App schlägt dir Titel aus dem ganzen Spotify-Katalog vor –
@@ -353,7 +353,10 @@ Problem: Musik hört am PC plötzlich auf
 Problem: "Spotify bremst gerade" / App startet nicht
   -> Nicht mehrfach neu starten. Die App wartet die Sperrzeit selbst
      ab (Countdown oben). Ab 0.17 braucht sie am PC praktisch keine
-     laufenden Anfragen mehr, am Handy etwa 2 pro Minute.
+     laufenden Anfragen mehr, am Handy etwa 4 pro Minute.
+  -> Ab 0.17.1 läuft der tägliche Abgleich aller Lieblingssongs
+     gedrosselt im Hintergrund ("Lieblingssongs abgleichen" oben) und
+     macht nach dem Schließen dort weiter, wo er war.
 
 Problem: Windows blockiert Rhythmus.exe ("Windows hat den PC geschützt")
   -> "Weitere Informationen" -> "Trotzdem ausführen". Das passiert,
